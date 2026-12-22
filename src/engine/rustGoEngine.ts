@@ -1,4 +1,3 @@
-import { sha256Hex } from './sha256';
 import type {
   CargoBayInput,
   CargoBayResult,
@@ -382,8 +381,18 @@ export function simulateObjectStorageAzure(
   };
 }
 
+function rustWithMetaJsonExtension(key: string): string {
+  const slash = key.lastIndexOf('/');
+  const dir = slash === -1 ? '' : key.slice(0, slash + 1);
+  const file = slash === -1 ? key : key.slice(slash + 1);
+  const dot = file.lastIndexOf('.');
+  const stem = dot > 0 ? file.slice(0, dot) : file;
+  return `${dir}${stem}.meta.json`;
+}
+
 /**
- * Simulates metorial/object-storage@60d5ff3 local backend metadata sidecar & delete bugs.
+ * Simulates metorial/object-storage@60d5ff3 local backend Path::with_extension("meta.json")
+ * collision and deletion-induced metadata loss (local.rs:40-44, 220-238).
  */
 export function simulateObjectStorageLocalMeta(
   input: ObjectStorageLocalMetaInput,
@@ -396,51 +405,56 @@ export function simulateObjectStorageLocalMeta(
     k.includes('..') || k.startsWith('/') || k.includes('\\') || k.includes('\0');
 
   if (mode === 'head') {
-    const flatFiles = new Map<string, { kind: 'blob' | 'meta'; ownerKey: string }>();
+    const blobs = new Map<string, string>();
+    const metas = new Map<string, string>();
     let sidecarCollision = false;
 
     for (const key of input.keysToPut) {
-      const metaPath = `${key}.meta`;
-      if (flatFiles.has(key) && flatFiles.get(key)?.kind === 'meta') {
+      const metaPath = rustWithMetaJsonExtension(key);
+      const existingOwner = metas.get(metaPath);
+      if (existingOwner && existingOwner !== key) {
         sidecarCollision = true;
-        vulnerabilitiesTriggered.push('local-meta-sidecar-collision');
+        if (!vulnerabilitiesTriggered.includes('local-meta-sidecar-collision')) {
+          vulnerabilitiesTriggered.push('local-meta-sidecar-collision');
+        }
         trace.push(
-          `HEAD: putting key "${key}" overwrote existing metadata sidecar file for "${flatFiles.get(key)?.ownerKey}".`,
+          `HEAD: with_extension("meta.json") mapped "${key}" to "${metaPath}", colliding with and overwriting metadata for "${existingOwner}".`,
         );
       }
-      flatFiles.set(key, { kind: 'blob', ownerKey: key });
-      flatFiles.set(metaPath, { kind: 'meta', ownerKey: key });
+      blobs.set(key, key);
+      metas.set(metaPath, key);
     }
 
     if (input.keyToDelete) {
-      // HEAD bug: deletes blob file ONLY, leaving `${keyToDelete}.meta` orphaned!
-      flatFiles.delete(input.keyToDelete);
+      const delMetaPath = rustWithMetaJsonExtension(input.keyToDelete);
+      const metaOwnerBeforeDelete = metas.get(delMetaPath);
+      blobs.delete(input.keyToDelete);
+      metas.delete(delMetaPath);
       trace.push(
-        `HEAD: delete("${input.keyToDelete}") removed blob but left "${input.keyToDelete}.meta" orphaned on disk.`,
+        `HEAD: delete("${input.keyToDelete}") removed blob and "${delMetaPath}" (previously owned by "${metaOwnerBeforeDelete ?? 'none'}").`,
       );
     }
 
-    const blobEntry = flatFiles.get(input.keyToRead);
-    const metaEntry = flatFiles.get(`${input.keyToRead}.meta`);
-    const objectExists = blobEntry !== undefined && blobEntry.kind === 'blob';
-    const metadataFound = metaEntry !== undefined;
-    const metadataOwnerKey = metaEntry ? metaEntry.ownerKey : null;
+    const readMetaPath = rustWithMetaJsonExtension(input.keyToRead);
+    const objectExists = blobs.has(input.keyToRead);
+    const metadataOwnerKey = metas.get(readMetaPath) ?? null;
+    const metadataFound = metadataOwnerKey !== null;
 
-    const orphanedMetadataReturned = !objectExists && metadataFound;
+    const orphanedMetadataReturned = objectExists && !metadataFound;
     if (orphanedMetadataReturned) {
-      vulnerabilitiesTriggered.push('local-orphaned-metadata-after-delete');
+      vulnerabilitiesTriggered.push('local-metadata-deleted-by-sibling');
       trace.push(
-        `HEAD: readMeta("${input.keyToRead}") returned stale orphaned metadata even though object was deleted.`,
+        `HEAD: GET "${input.keyToRead}" failed with 404 NotFound because sibling delete removed shared "${readMetaPath}" while blob stays stranded on disk.`,
       );
     }
 
-    if (metaEntry && metaEntry.kind === 'blob') {
+    if (metadataFound && metadataOwnerKey !== input.keyToRead) {
       sidecarCollision = true;
       if (!vulnerabilitiesTriggered.includes('local-meta-sidecar-collision')) {
         vulnerabilitiesTriggered.push('local-meta-sidecar-collision');
       }
       trace.push(
-        `HEAD: readMeta("${input.keyToRead}") read attacker blob "${metaEntry.ownerKey}" instead of sidecar metadata.`,
+        `HEAD: GET "${input.keyToRead}" read corrupted metadata owned by "${metadataOwnerKey}" from shared "${readMetaPath}".`,
       );
     }
 
@@ -457,30 +471,30 @@ export function simulateObjectStorageLocalMeta(
     };
   }
 
-  // Patched mode: hashed separate blob & meta directories + atomic delete + traversal guard
+  // Patched mode: append ".meta.json" to full OsString (never replace extension) + traversal guard
   const blobs = new Map<string, string>();
   const metas = new Map<string, string>();
   let pathTraversalRejected = false;
 
   for (const key of input.keysToPut) {
-    if (hasUnsafeKey(key)) {
+    if (hasUnsafeKey(key) || key.endsWith('.meta.json')) {
       pathTraversalRejected = true;
-      trace.push(`PATCHED: rejected unsafe traversal key "${key}".`);
+      trace.push(`PATCHED: rejected unsafe key "${key}".`);
       continue;
     }
-    const id = sha256Hex(key);
-    blobs.set(id, key);
-    metas.set(id, key);
+    blobs.set(key, key);
+    metas.set(`${key}.meta.json`, key);
   }
 
   if (input.keyToDelete) {
     if (hasUnsafeKey(input.keyToDelete)) {
       pathTraversalRejected = true;
     } else {
-      const id = sha256Hex(input.keyToDelete);
-      blobs.delete(id);
-      metas.delete(id);
-      trace.push(`PATCHED: atomically deleted both blob and metadata for "${input.keyToDelete}".`);
+      blobs.delete(input.keyToDelete);
+      metas.delete(`${input.keyToDelete}.meta.json`);
+      trace.push(
+        `PATCHED: deleted "${input.keyToDelete}" and its isolated "${input.keyToDelete}.meta.json" without touching siblings.`,
+      );
     }
   }
 
@@ -499,13 +513,12 @@ export function simulateObjectStorageLocalMeta(
     };
   }
 
-  const readId = sha256Hex(input.keyToRead);
-  const objectExists = blobs.has(readId);
-  const metadataFound = metas.has(readId);
-  const metadataOwnerKey = metas.get(readId) ?? null;
+  const objectExists = blobs.has(input.keyToRead);
+  const metadataOwnerKey = metas.get(`${input.keyToRead}.meta.json`) ?? null;
+  const metadataFound = metadataOwnerKey !== null;
 
   trace.push(
-    `PATCHED: isolated hash-keyed blob/meta lookup for "${input.keyToRead}" -> exists=${String(objectExists)}, meta=${String(metadataFound)}.`,
+    `PATCHED: isolated OsString ".meta.json" lookup for "${input.keyToRead}" -> exists=${String(objectExists)}, meta=${String(metadataFound)}.`,
   );
 
   return {

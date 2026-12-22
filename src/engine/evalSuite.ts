@@ -46,7 +46,7 @@ export interface EvalCaseDefinition {
 }
 
 export const EXPECTED_PARITY_SHA256 =
-  'f1beea687d356191433750adefed25ae31017d4c3abc503000272454c4592e16';
+  'c7ac3f0bb0db4c5ac87daaeffd89bc4b0098338b394c1f0aef7b47ab853a743d';
 
 const VALID_DIGEST_A =
   'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -1571,7 +1571,7 @@ export const EVAL_CASES: readonly EvalCaseDefinition[] = [
   },
   {
     id: 'OBS-03',
-    title: 'Local backend delete leaves orphaned .meta sidecar readable on HEAD',
+    title: 'Local backend with_extension("meta.json") deletes sibling doc.pdf metadata when doc.txt is deleted on HEAD',
     repo: 'metorial/object-storage@60d5ff3',
     subsystem: 'rust-go',
     severity: 'high',
@@ -1579,28 +1579,28 @@ export const EVAL_CASES: readonly EvalCaseDefinition[] = [
     run: (mode) => {
       const r = simulateObjectStorageLocalMeta(
         {
-          keysToPut: ['tenant-a/report.pdf'],
-          keyToDelete: 'tenant-a/report.pdf',
-          keyToRead: 'tenant-a/report.pdf',
+          keysToPut: ['tenant-a/doc.pdf', 'tenant-a/doc.txt'],
+          keyToDelete: 'tenant-a/doc.txt',
+          keyToRead: 'tenant-a/doc.pdf',
         },
         mode,
       );
       return {
         metadataFound: r.metadataFound,
         objectExists: r.objectExists,
-        orphanedMetadataReturned: r.orphanedMetadataReturned,
+        sidecarCollision: r.sidecarCollision,
         vulnCount: r.vulnerabilitiesTriggered.length,
       };
     },
     expectHead: (s) =>
-      s.objectExists === false &&
-      s.metadataFound === true &&
-      s.orphanedMetadataReturned === true &&
-      s.vulnCount === 1,
-    expectPatched: (s) =>
-      s.objectExists === false &&
+      s.objectExists === true &&
       s.metadataFound === false &&
-      s.orphanedMetadataReturned === false &&
+      s.sidecarCollision === true &&
+      s.vulnCount === 2,
+    expectPatched: (s) =>
+      s.objectExists === true &&
+      s.metadataFound === true &&
+      s.sidecarCollision === false &&
       s.vulnCount === 0,
   },
   {

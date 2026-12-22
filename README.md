@@ -57,7 +57,7 @@ All 9 unified diffs live under [`patches/`](patches/) and were checked with `git
 npm run typecheck
 npm test
 
-# 2. Independent Python 3 60-case SHA-256 parity suite (exact digest match: f1beea68...4592e16)
+# 2. Independent Python 3 60-case SHA-256 parity suite (exact digest match: c7ac3f0b...853a743d)
 python -m pytest python/test_parity.py -v
 python python/gate_xray_parity.py
 

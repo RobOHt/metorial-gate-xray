@@ -53,7 +53,7 @@ export function MetricTile({
   return (
     <div className={`rounded-lg border p-3 ${toneClasses[tone]}`}>
       <div className="text-[11px] font-mono uppercase tracking-wider text-slate-400">{label}</div>
-      <div className="mt-1 text-lg font-mono font-semibold break-all">{value}</div>
+      <div className="mt-1 text-base sm:text-lg font-mono font-semibold break-words leading-snug">{value}</div>
       {subtext && <div className="mt-0.5 text-xs text-slate-400">{subtext}</div>}
     </div>
   );
@@ -130,7 +130,7 @@ export function TraceConsole({
         {lines.map((line, i) => (
           <li key={i} className="flex gap-2.5 leading-relaxed">
             <span className="text-slate-600 select-none shrink-0 w-5 text-right">{i + 1}.</span>
-            <span className="break-all">{line}</span>
+            <span className="break-words">{line}</span>
           </li>
         ))}
       </ol>

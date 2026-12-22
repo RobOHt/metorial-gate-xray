@@ -348,16 +348,16 @@ describe('Cosmos, Signal, and Rust/Go engines', () => {
 
     expect(
       simulateObjectStorageLocalMeta(
-        { keysToPut: ['a'], keyToDelete: 'a', keyToRead: 'a' },
+        { keysToPut: ['doc.pdf', 'doc.txt'], keyToDelete: 'doc.txt', keyToRead: 'doc.pdf' },
         'head',
-      ).orphanedMetadataReturned,
-    ).toBe(true);
+      ).metadataFound,
+    ).toBe(false);
     expect(
       simulateObjectStorageLocalMeta(
-        { keysToPut: ['a'], keyToDelete: 'a', keyToRead: 'a' },
+        { keysToPut: ['doc.pdf', 'doc.txt'], keyToDelete: 'doc.txt', keyToRead: 'doc.pdf' },
         'patched',
-      ).orphanedMetadataReturned,
-    ).toBe(false);
+      ).metadataFound,
+    ).toBe(true);
 
     expect(
       simulateObjectStorageLock(
@@ -412,7 +412,7 @@ describe('60-case verification and cross-language parity suite', () => {
     expect(summary.canonicalDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(summary.canonicalDigest).toBe(EXPECTED_PARITY_SHA256);
     expect(summary.canonicalDigest).toBe(
-      'f1beea687d356191433750adefed25ae31017d4c3abc503000272454c4592e16',
+      'c7ac3f0bb0db4c5ac87daaeffd89bc4b0098338b394c1f0aef7b47ab853a743d',
     );
   });
 });

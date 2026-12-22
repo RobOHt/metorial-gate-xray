@@ -1515,6 +1515,15 @@ def simulate_object_storage_azure(
     }
 
 
+def _rust_with_meta_json_extension(key: str) -> str:
+    slash = key.rfind("/")
+    dir_part = "" if slash == -1 else key[: slash + 1]
+    file_part = key if slash == -1 else key[slash + 1 :]
+    dot = file_part.rfind(".")
+    stem = file_part[:dot] if dot > 0 else file_part
+    return f"{dir_part}{stem}.meta.json"
+
+
 def simulate_object_storage_local_meta(
     *,
     keys_to_put: list[str],
@@ -1528,25 +1537,29 @@ def simulate_object_storage_local_meta(
         return (".." in k) or k.startswith("/") or ("\\" in k) or ("\x00" in k)
 
     if mode == "head":
-        flat: dict[str, tuple[str, str]] = {}
+        blobs: dict[str, str] = {}
+        metas: dict[str, str] = {}
         sidecar_collision = False
         for k in keys_to_put:
-            if k in flat and flat[k][0] == "meta":
+            meta_path = _rust_with_meta_json_extension(k)
+            existing_owner = metas.get(meta_path)
+            if existing_owner is not None and existing_owner != k:
                 sidecar_collision = True
-                vulns.append("local-meta-sidecar-collision")
-            flat[k] = ("blob", k)
-            flat[f"{k}.meta"] = ("meta", k)
+                if "local-meta-sidecar-collision" not in vulns:
+                    vulns.append("local-meta-sidecar-collision")
+            blobs[k] = k
+            metas[meta_path] = k
         if key_to_delete:
-            flat.pop(key_to_delete, None)
-        blob_entry = flat.get(key_to_read)
-        meta_entry = flat.get(f"{key_to_read}.meta")
-        obj_exists = blob_entry is not None and blob_entry[0] == "blob"
-        meta_found = meta_entry is not None
-        meta_owner = meta_entry[1] if meta_entry is not None else None
-        orphaned = (not obj_exists) and meta_found
+            blobs.pop(key_to_delete, None)
+            metas.pop(_rust_with_meta_json_extension(key_to_delete), None)
+        read_meta_path = _rust_with_meta_json_extension(key_to_read)
+        obj_exists = key_to_read in blobs
+        meta_owner = metas.get(read_meta_path)
+        meta_found = meta_owner is not None
+        orphaned = obj_exists and (not meta_found)
         if orphaned:
-            vulns.append("local-orphaned-metadata-after-delete")
-        if meta_entry is not None and meta_entry[0] == "blob":
+            vulns.append("local-metadata-deleted-by-sibling")
+        if meta_found and meta_owner != key_to_read:
             sidecar_collision = True
             if "local-meta-sidecar-collision" not in vulns:
                 vulns.append("local-meta-sidecar-collision")
@@ -1559,18 +1572,16 @@ def simulate_object_storage_local_meta(
             "vulnerabilitiesTriggered": vulns,
         }
 
-    blobs: dict[str, str] = {}
-    metas: dict[str, str] = {}
+    blobs = {}
+    metas = {}
     for k in keys_to_put:
-        if is_unsafe(k):
+        if is_unsafe(k) or k.endswith(".meta.json"):
             continue
-        h = sha256_hex(k)
-        blobs[h] = k
-        metas[h] = k
+        blobs[k] = k
+        metas[f"{k}.meta.json"] = k
     if key_to_delete and not is_unsafe(key_to_delete):
-        h = sha256_hex(key_to_delete)
-        blobs.pop(h, None)
-        metas.pop(h, None)
+        blobs.pop(key_to_delete, None)
+        metas.pop(f"{key_to_delete}.meta.json", None)
     if is_unsafe(key_to_read):
         return {
             "objectExists": False,
@@ -1580,11 +1591,11 @@ def simulate_object_storage_local_meta(
             "sidecarCollision": False,
             "vulnerabilitiesTriggered": vulns,
         }
-    rh = sha256_hex(key_to_read)
+    meta_owner = metas.get(f"{key_to_read}.meta.json")
     return {
-        "objectExists": rh in blobs,
-        "metadataFound": rh in metas,
-        "metadataOwnerKey": metas.get(rh),
+        "objectExists": key_to_read in blobs,
+        "metadataFound": meta_owner is not None,
+        "metadataOwnerKey": meta_owner,
         "orphanedMetadataReturned": False,
         "sidecarCollision": False,
         "vulnerabilitiesTriggered": vulns,
@@ -3189,24 +3200,24 @@ def _build_eval_cases() -> list[EvalCaseDef]:
                 lambda r: {
                     "metadataFound": r["metadataFound"],
                     "objectExists": r["objectExists"],
-                    "orphanedMetadataReturned": r["orphanedMetadataReturned"],
+                    "sidecarCollision": r["sidecarCollision"],
                     "vulnCount": len(r["vulnerabilitiesTriggered"]),
                 }
             )(
                 simulate_object_storage_local_meta(
-                    keys_to_put=["tenant-a/report.pdf"],
-                    key_to_delete="tenant-a/report.pdf",
-                    key_to_read="tenant-a/report.pdf",
+                    keys_to_put=["tenant-a/doc.pdf", "tenant-a/doc.txt"],
+                    key_to_delete="tenant-a/doc.txt",
+                    key_to_read="tenant-a/doc.pdf",
                     mode=m,
                 )
             ),
-            expect_head=lambda s: s["objectExists"] is False
-            and s["metadataFound"] is True
-            and s["orphanedMetadataReturned"] is True
-            and s["vulnCount"] == 1,
-            expect_patched=lambda s: s["objectExists"] is False
+            expect_head=lambda s: s["objectExists"] is True
             and s["metadataFound"] is False
-            and s["orphanedMetadataReturned"] is False
+            and s["sidecarCollision"] is True
+            and s["vulnCount"] == 2,
+            expect_patched=lambda s: s["objectExists"] is True
+            and s["metadataFound"] is True
+            and s["sidecarCollision"] is False
             and s["vulnCount"] == 0,
         ),
         EvalCaseDef(

@@ -267,7 +267,7 @@ export function RustGoTab({ mode }: { mode: EngineMode }) {
           {/* Azure SAS */}
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-3">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-100">Azure SAS Scope (`azure.rs:531`)</span>
+              <span className="text-xs font-semibold text-slate-100">Azure SAS Scope <span className="font-mono text-slate-400">(azure.rs:531)</span></span>
               <select
                 value={azurePurpose}
                 onChange={(e) => setAzurePurpose(e.target.value as 'retrieve' | 'upload')}
@@ -297,7 +297,7 @@ export function RustGoTab({ mode }: { mode: EngineMode }) {
           {/* LocalBackend meta.json collision */}
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-3">
             <div className="text-xs font-semibold text-slate-100">
-              Local Sidecar Collision (`local.rs:40`)
+              Local Sidecar Collision <span className="font-mono text-slate-400">(local.rs:40)</span>
             </div>
             <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono">
               <input
@@ -338,7 +338,7 @@ export function RustGoTab({ mode }: { mode: EngineMode }) {
           {/* Distributed Lock */}
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-100">Lock CAS (`metadata.rs:355`)</span>
+              <span className="text-xs font-semibold text-slate-100">Lock CAS <span className="font-mono text-slate-400">(metadata.rs:355)</span></span>
               <select
                 value={lockScenario}
                 onChange={(e) =>

@@ -260,7 +260,7 @@ export function CosmosTab({ mode }: { mode: EngineMode }) {
                 onChange={(e) => setMalformedVault(e.target.checked)}
                 className="accent-rose-500"
               />
-              <span>Inject malformed Vault PKI secret (`secret.Data` nil)</span>
+              <span>Inject malformed Vault PKI secret (<code className="font-mono text-amber-300">secret.Data</code> nil)</span>
             </label>
           </div>
 

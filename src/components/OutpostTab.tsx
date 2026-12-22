@@ -403,9 +403,15 @@ export function OutpostTab({ mode }: { mode: EngineMode }) {
                 }
               />
               <MetricTile
-                label="PII Redacted"
-                value={classifyActive.piiRedacted ? 'YES' : 'BYPASSED / BLOCKED'}
-                tone={classifyActive.vulnerabilitiesTriggered.length > 0 ? 'danger' : 'info'}
+                label="PII Protection"
+                value={
+                  classifyActive.piiRedacted
+                    ? 'REDACTED'
+                    : classifyActive.blockedStatus !== null
+                      ? 'BLOCKED'
+                      : 'BYPASSED'
+                }
+                tone={classifyActive.vulnerabilitiesTriggered.length > 0 ? 'danger' : 'success'}
               />
               <MetricTile
                 label="HTTP Guard"
@@ -416,7 +422,7 @@ export function OutpostTab({ mode }: { mode: EngineMode }) {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono">
               <div className="rounded-lg border border-rose-500/30 bg-rose-950/15 p-3">
-                <div className="text-rose-300 font-semibold">HEAD (`a664c95`) Result</div>
+                <div className="text-rose-300 font-semibold">HEAD (a664c95) Result</div>
                 <div className="mt-1 text-slate-300">
                   kind=<span className="text-rose-200">{classifyHead.classification}</span> · middleware=
                   {String(classifyHead.middlewareExecuted)} · vulns={classifyHead.vulnerabilitiesTriggered.length}
@@ -607,7 +613,7 @@ export function OutpostTab({ mode }: { mode: EngineMode }) {
                     onChange={(e) => setInjectServerReqId1(e.target.checked)}
                     className="accent-sky-500"
                   />
-                  <span>Emit server request `sampling/createMessage` with id={clientReqId} before reply</span>
+                  <span>Emit server request <code className="font-mono text-sky-300">sampling/createMessage</code> with id={clientReqId} before reply</span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer text-slate-300">
                   <input
@@ -616,7 +622,7 @@ export function OutpostTab({ mode }: { mode: EngineMode }) {
                     onChange={(e) => setInjectLogNotification(e.target.checked)}
                     className="accent-sky-500"
                   />
-                  <span>Emit intermediate `notifications/message` frame carrying PII</span>
+                  <span>Emit intermediate <code className="font-mono text-sky-300">notifications/message</code> frame carrying PII</span>
                 </label>
               </div>
             </PanelCard>
@@ -817,7 +823,7 @@ export function OutpostTab({ mode }: { mode: EngineMode }) {
                     onChange={(e) => setChildAccessEmpty(e.target.checked)}
                     className="accent-sky-500"
                   />
-                  <span>Child Outpost manifest has empty access (`childAccess = []`)</span>
+                  <span>Child Outpost manifest has empty access (<code className="font-mono text-sky-300">childAccess = []</code>)</span>
                 </label>
               </div>
             </PanelCard>

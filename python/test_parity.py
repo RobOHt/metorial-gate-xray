@@ -29,7 +29,7 @@ from gate_xray_parity import (
 )
 
 EXPECTED_PARITY_SHA256 = (
-    "f1beea687d356191433750adefed25ae31017d4c3abc503000272454c4592e16"
+    "c7ac3f0bb0db4c5ac87daaeffd89bc4b0098338b394c1f0aef7b47ab853a743d"
 )
 
 

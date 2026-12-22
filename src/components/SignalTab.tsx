@@ -179,7 +179,7 @@ export function SignalTab({ mode }: { mode: EngineMode }) {
                 onChange={(e) => setSoftDeleted(e.target.checked)}
                 className="accent-rose-500"
               />
-              <span>Tenant calls `deleteEventDestination()` before emitting event</span>
+              <span>Tenant calls <code className="font-mono text-rose-300">deleteEventDestination()</code> before emitting event</span>
             </label>
           </div>
           <div className="lg:col-span-7 space-y-4">
