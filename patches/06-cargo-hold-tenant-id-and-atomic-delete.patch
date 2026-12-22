@@ -1,0 +1,89 @@
+diff --git a/src/handlers_public.rs b/src/handlers_public.rs
+index 222418a..d8f29a2 100644
+--- a/src/handlers_public.rs
++++ b/src/handlers_public.rs
+@@ -135,7 +135,7 @@ pub async fn get_file(
+ 
+     let mut conn = state.db_pool.get().map_err(|_| AppError::DatabaseError)?;
+ 
+-    let tenant = get_or_create_tenant(&mut conn, tenant_id, &state)?;
++    let tenant = get_tenant(&mut conn, tenant_id)?;
+ 
+     let file: File = files::table
+         .filter(files::id.eq(&file_id))
+@@ -172,7 +172,7 @@ pub async fn get_file_content(
+ 
+     let mut conn = state.db_pool.get().map_err(|_| AppError::DatabaseError)?;
+ 
+-    let tenant = get_or_create_tenant(&mut conn, tenant_id, &state)?;
++    let tenant = get_tenant(&mut conn, tenant_id)?;
+ 
+     let file: File = files::table
+         .filter(files::id.eq(&file_id))
+@@ -194,6 +194,15 @@ pub async fn get_file_content(
+         .into_response())
+ }
+ 
++fn get_tenant(conn: &mut PgConnection, tenant_id_str: &str) -> Result<Tenant, AppError> {
++    tenants::table
++        .filter(tenants::id.eq(tenant_id_str))
++        .first(conn)
++        .optional()
++        .map_err(|_| AppError::DatabaseError)?
++        .ok_or(AppError::NotFound)
++}
++
+ fn get_or_create_tenant(
+     conn: &mut PgConnection,
+     tenant_id_str: &str,
+@@ -213,11 +222,10 @@ fn get_or_create_tenant(
+         .snowflake_gen
+         .generate()
+         .map_err(|_| AppError::InternalError)?;
+-    let tenant_id = crate::snowflake::generate_prefixed_id("tenant", tenant_oid);
+ 
+     let new_tenant = NewTenant {
+         oid: tenant_oid,
+-        id: tenant_id,
++        id: tenant_id_str.to_string(),
+         name: tenant_id_str.to_string(),
+     };
+ 
+diff --git a/src/handlers_private.rs b/src/handlers_private.rs
+index 7dec254..bb8e2d5 100644
+--- a/src/handlers_private.rs
++++ b/src/handlers_private.rs
+@@ -36,18 +36,24 @@ pub async fn delete_file(
+         .await
+         .map_err(|e| AppError::StorageError(e.to_string()))?;
+ 
+-    diesel::delete(files::table.find(file.oid))
++    let deleted_rows = diesel::delete(files::table.find(file.oid))
+         .execute(&mut conn)
+         .map_err(|_| AppError::DatabaseError)?;
+ 
+-    diesel::update(tenants::table.find(tenant.oid))
+-        .set((
+-            tenants::total_files_bytes.eq(tenants::total_files_bytes - file.bytes),
+-            tenants::file_count.eq(tenants::file_count - 1),
+-            tenants::updated_at.eq(Utc::now().naive_utc()),
+-        ))
+-        .execute(&mut conn)
+-        .map_err(|_| AppError::DatabaseError)?;
++    if deleted_rows == 0 {
++        return Err(AppError::NotFound);
++    }
++
++    if deleted_rows == 1 {
++        diesel::update(tenants::table.find(tenant.oid))
++            .set((
++                tenants::total_files_bytes.eq(tenants::total_files_bytes - file.bytes),
++                tenants::file_count.eq(tenants::file_count - 1),
++                tenants::updated_at.eq(Utc::now().naive_utc()),
++            ))
++            .execute(&mut conn)
++            .map_err(|_| AppError::DatabaseError)?;
++    }
+ 
+     Ok(Json(FileResponse {
+         id: file.id,

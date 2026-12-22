@@ -1,0 +1,97 @@
+diff --git a/packages/proto/src/handler/provider.ts b/packages/proto/src/handler/provider.ts
+index 16f011e..f08e206 100644
+--- a/packages/proto/src/handler/provider.ts
++++ b/packages/proto/src/handler/provider.ts
+@@ -63,7 +63,7 @@ export class SlatesProviderProtoHandlerManager {
+       if (typeof input !== 'object' || input === null) {
+         return {
+           jsonrpc: '2.0' as const,
+-          id: (input as any).id,
++          id: (input as any)?.id ?? null,
+           error: toSlateErrorResponse(badRequestError({ message: 'Invalid input' }))
+         };
+       }
+@@ -71,7 +71,7 @@ export class SlatesProviderProtoHandlerManager {
+       if (input.jsonrpc !== '2.0') {
+         return {
+           jsonrpc: '2.0' as const,
+-          id: (input as any).id,
++          id: (input as any)?.id ?? null,
+           error: toSlateErrorResponse(badRequestError({ message: 'Invalid jsonrpc version' }))
+         };
+       }
+@@ -80,7 +80,7 @@ export class SlatesProviderProtoHandlerManager {
+       if (typeof method !== 'string') {
+         return {
+           jsonrpc: '2.0' as const,
+-          id: (input as any).id,
++          id: (input as any)?.id ?? null,
+           error: toSlateErrorResponse(
+             badRequestError({ message: 'Invalid or missing method' })
+           )
+@@ -91,7 +91,7 @@ export class SlatesProviderProtoHandlerManager {
+       if (!impl) {
+         return {
+           jsonrpc: '2.0' as const,
+-          id: (input as any).id,
++          id: (input as any)?.id ?? null,
+           error: toSlateErrorResponse(notFoundError('handler', input.method))
+         };
+       }
+@@ -100,7 +100,7 @@ export class SlatesProviderProtoHandlerManager {
+       if (!parsed.success) {
+         return {
+           jsonrpc: '2.0' as const,
+-          id: (input as any).id,
++          id: (input as any)?.id ?? null,
+           error: toSlateErrorResponse(
+             validationError({
+               entity: 'request',
+@@ -133,7 +133,7 @@ export class SlatesProviderProtoHandlerManager {
+ 
+       return {
+         jsonrpc: '2.0' as const,
+-        id: (input as any).id,
++        id: (input as any)?.id ?? null,
+         error: toSlateErrorResponse(err, {
+           message: 'Internal server error'
+         })
+diff --git a/packages/proto/src/messages/auth.ts b/packages/proto/src/messages/auth.ts
+index 78581b9..dc909e8 100644
+--- a/packages/proto/src/messages/auth.ts
++++ b/packages/proto/src/messages/auth.ts
+@@ -122,7 +122,7 @@ export let slatesMessageAuthDefaultInputGetResponse = z.object({
+   jsonrpc: z.literal('2.0'),
+   id: z.string(),
+   result: withRequestTraces({
+-    input: z.record(z.string(), z.any())
++    input: z.record(z.string(), z.any()).nullable()
+   })
+ });
+ 
+diff --git a/packages/provider-handler/src/index.ts b/packages/provider-handler/src/index.ts
+index 75620fd..d4cf82d 100644
+--- a/packages/provider-handler/src/index.ts
++++ b/packages/provider-handler/src/index.ts
+@@ -89,12 +89,18 @@ let toWebhookRequest = (
+     SlatesMessageTriggerGroupWebhookProcessRequest['params'],
+     'url' | 'method' | 'headers' | 'body'
+   >
+-) =>
+-  new Request(params.url, {
++) => {
++  let method = params.method.toUpperCase();
++  let allowsBody = method !== 'GET' && method !== 'HEAD';
++
++  return new Request(params.url, {
+     method: params.method,
+     headers: params.headers,
+-    body: params.body ? Uint8Array.from(atob(params.body.content), c => c.charCodeAt(0)) : null
++    ...(allowsBody && params.body
++      ? { body: Uint8Array.from(atob(params.body.content), c => c.charCodeAt(0)) }
++      : {})
+   });
++};
+ 
+ let routeAttachmentsThroughDirectUpload = async (
+   attachments: SlateAttachment[] | undefined,

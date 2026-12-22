@@ -1,0 +1,60 @@
+diff --git a/v1/sandbox/port.go b/v1/sandbox/port.go
+index 4b07245..bcea66e 100644
+--- a/v1/sandbox/port.go
++++ b/v1/sandbox/port.go
+@@ -23,17 +23,41 @@ type Port struct {
+ 	url    atomic.Value
+ }
+ 
+-func connectPort(ctx context.Context, port int, access *accessCache, client *http.Client) (*Port, error) {
++func sameOrigin(a, b *url.URL) bool {
++	if a == nil || b == nil {
++		return false
++	}
++	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
++}
++
++func withRedirectTokenStrip(client *http.Client) *http.Client {
+ 	if client == nil {
+ 		client = http.DefaultClient
+ 	}
++	cloned := *client
++	prevCheck := client.CheckRedirect
++	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
++		if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
++			req.Header.Del(tokenHeader)
++		}
++		if prevCheck != nil {
++			return prevCheck(req, via)
++		}
++		if len(via) >= 10 {
++			return fmt.Errorf("stopped after 10 redirects")
++		}
++		return nil
++	}
++	return &cloned
++}
+ 
++func connectPort(ctx context.Context, port int, access *accessCache, client *http.Client) (*Port, error) {
+ 	grant, err := access.get(ctx)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+-	connection := &Port{Port: port, access: access, client: client}
++	connection := &Port{Port: port, access: access, client: withRedirectTokenStrip(client)}
+ 	connection.url.Store(grant.URL)
+ 	return connection, nil
+ }
+diff --git a/v1/metorial.go b/v1/metorial.go
+index 9ad9457..faebf5a 100644
+--- a/v1/metorial.go
++++ b/v1/metorial.go
+@@ -327,6 +327,7 @@ func New(opts ...Option) (*MetorialSdk, error) {
+ 		SandboxSpecs:                          endpoints.NewSandboxSpecsEndpoint(c),
+ 		Sandbox:                               sandbox.NewClient(endpoints.NewSandboxMachinesAccessEndpoint(c)),
+ 		Management: &ManagementEndpoints{
++			Instance:                              management.NewInstanceEndpoint(c),
+ 			Providers:                             management.NewProvidersEndpoint(c),
+ 			ProvidersVersions:                     management.NewProvidersVersionsEndpoint(c),
+ 			ProvidersTools:                        management.NewProvidersToolsEndpoint(c),

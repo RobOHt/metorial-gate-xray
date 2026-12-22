@@ -1,0 +1,384 @@
+diff --git a/src/upstream.rs b/src/upstream.rs
+index 9dd4671..335af78 100644
+--- a/src/upstream.rs
++++ b/src/upstream.rs
+@@ -51,6 +51,14 @@ impl UpstreamClient {
+             )));
+         }
+ 
++        if !response.status().is_success() {
++            return Err(ProxyError::Internal(format!(
++                "Upstream returned status {} for manifest {}",
++                response.status(),
++                reference
++            )));
++        }
++
+         let content_type = response
+             .headers()
+             .get(header::CONTENT_TYPE)
+@@ -78,6 +86,14 @@ impl UpstreamClient {
+             return Err(ProxyError::NotFound(format!("Blob not found: {}", digest)));
+         }
+ 
++        if !response.status().is_success() {
++            return Err(ProxyError::Internal(format!(
++                "Upstream returned status {} for blob {}",
++                response.status(),
++                digest
++            )));
++        }
++
+         response.bytes().await.map_err(|e| ProxyError::Upstream(e))
+     }
+ 
+@@ -86,6 +102,20 @@ impl UpstreamClient {
+ 
+         let response = self.make_authenticated_request(repo, &url, false).await?;
+ 
++        if response.status() == StatusCode::NOT_FOUND {
++            return Err(ProxyError::NotFound(format!(
++                "Tags not found for repository: {}",
++                repo.upstream_name
++            )));
++        }
++
++        if !response.status().is_success() {
++            return Err(ProxyError::Internal(format!(
++                "Upstream returned status {} for tags",
++                response.status()
++            )));
++        }
++
+         response.bytes().await.map_err(|e| ProxyError::Upstream(e))
+     }
+ 
+diff --git a/src/cache.rs b/src/cache.rs
+index 8af7d82..e04cedb 100644
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -3,6 +3,7 @@ use crate::error::{ProxyError, Result};
+ use bytes::Bytes;
+ use chrono::{DateTime, Utc};
+ use serde::{Deserialize, Serialize};
++use std::collections::HashSet;
+ use std::path::PathBuf;
+ use std::sync::Arc;
+ use tokio::fs;
+@@ -10,12 +11,36 @@ use tokio::io::AsyncWriteExt;
+ use tokio::sync::RwLock;
+ use tracing::{debug, error, info, warn};
+ 
++pub fn validate_digest(digest: &str) -> Result<()> {
++    let Some(hex_part) = digest.strip_prefix("sha256:") else {
++        return Err(ProxyError::Forbidden(format!(
++            "Invalid OCI digest format: {}",
++            digest
++        )));
++    };
++
++    if hex_part.len() != 64
++        || !hex_part
++            .bytes()
++            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
++    {
++        return Err(ProxyError::Forbidden(format!(
++            "Invalid OCI digest format: {}",
++            digest
++        )));
++    }
++
++    Ok(())
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ struct CacheEntry {
+     digest: String,
+     size: u64,
+     last_accessed: DateTime<Utc>,
+     created: DateTime<Utc>,
++    #[serde(default)]
++    repositories: HashSet<String>,
+ }
+ 
+ pub struct BlobCache {
+@@ -55,7 +80,8 @@ impl BlobCache {
+         Ok(size)
+     }
+ 
+-    pub async fn get(&self, digest: &str) -> Result<Option<Bytes>> {
++    pub async fn get(&self, repository: &str, digest: &str) -> Result<Option<Bytes>> {
++        validate_digest(digest)?;
+         let key = digest.as_bytes();
+ 
+         let entry_data = match self.db.get(key) {
+@@ -72,7 +98,11 @@ impl BlobCache {
+         let mut entry: CacheEntry = serde_json::from_slice(&entry_data)
+             .map_err(|e| ProxyError::Cache(format!("Failed to parse cache entry: {}", e)))?;
+ 
+-        let blob_path = self.blob_path(digest);
++        if !entry.repositories.contains(repository) {
++            return Ok(None);
++        }
++
++        let blob_path = self.blob_path(digest)?;
+ 
+         if !blob_path.exists() {
+             warn!("Cache entry exists but blob file missing: {}", digest);
+@@ -98,9 +128,15 @@ impl BlobCache {
+         }
+     }
+ 
+-    pub async fn put(&self, digest: &str, data: Bytes) -> Result<()> {
++    pub async fn put(&self, repository: &str, digest: &str, data: Bytes) -> Result<()> {
++        validate_digest(digest)?;
+         let size = data.len() as u64;
+-        let blob_path = self.blob_path(digest);
++        let blob_path = self.blob_path(digest)?;
++
++        let existing = match self.db.get(digest.as_bytes()) {
++            Ok(Some(raw)) => serde_json::from_slice::<CacheEntry>(&raw).ok(),
++            _ => None,
++        };
+ 
+         if let Some(parent) = blob_path.parent() {
+             fs::create_dir_all(parent).await.map_err(|e| {
+@@ -120,11 +156,19 @@ impl BlobCache {
+             .await
+             .map_err(|e| ProxyError::Cache(format!("Failed to sync cache file: {}", e)))?;
+ 
++        let mut repositories = existing
++            .as_ref()
++            .map(|e| e.repositories.clone())
++            .unwrap_or_default();
++        repositories.insert(repository.to_string());
++
++        let now = Utc::now();
+         let entry = CacheEntry {
+             digest: digest.to_string(),
+             size,
+-            last_accessed: Utc::now(),
+-            created: Utc::now(),
++            last_accessed: now,
++            created: existing.as_ref().map(|e| e.created).unwrap_or(now),
++            repositories,
+         };
+ 
+         let entry_data = serde_json::to_vec(&entry)
+@@ -135,7 +179,11 @@ impl BlobCache {
+             .map_err(|e| ProxyError::Cache(format!("Failed to store cache metadata: {}", e)))?;
+ 
+         let mut total = self.total_size.write().await;
+-        *total += size;
++        if let Some(prev) = existing {
++            *total = total.saturating_sub(prev.size) + size;
++        } else {
++            *total += size;
++        }
+ 
+         debug!("Cached blob {} ({} bytes)", digest, size);
+ 
+@@ -207,7 +255,7 @@ impl BlobCache {
+     }
+ 
+     async fn remove_entry(&self, key: &[u8], entry: &CacheEntry) -> Result<()> {
+-        let blob_path = self.blob_path(&entry.digest);
++        let blob_path = self.blob_path(&entry.digest)?;
+ 
+         if blob_path.exists() {
+             fs::remove_file(&blob_path)
+@@ -225,14 +273,16 @@ impl BlobCache {
+         Ok(())
+     }
+ 
+-    fn blob_path(&self, digest: &str) -> PathBuf {
+-        let digest_clean = digest.replace(':', "_");
+-        let prefix = &digest_clean[..std::cmp::min(2, digest_clean.len())];
+-        self.config
++    fn blob_path(&self, digest: &str) -> Result<PathBuf> {
++        validate_digest(digest)?;
++        let hex_part = &digest["sha256:".len()..];
++        let prefix = &hex_part[..2];
++        Ok(self
++            .config
+             .directory
+             .join("blobs")
+             .join(prefix)
+-            .join(digest_clean)
++            .join(format!("sha256_{}", hex_part)))
+     }
+ 
+     pub async fn start_cleanup_task(cache: Arc<BlobCache>) {
+@@ -267,20 +317,30 @@ mod tests {
+     #[tokio::test]
+     async fn test_cache_put_and_get() {
+         let (cache, _temp) = create_test_cache().await;
+-        let digest = "sha256:abc123";
++        let digest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+         let data = Bytes::from("test data");
+ 
+-        cache.put(digest, data.clone()).await.unwrap();
++        cache.put("repo-a", digest, data.clone()).await.unwrap();
+ 
+-        let retrieved = cache.get(digest).await.unwrap();
++        let retrieved = cache.get("repo-a", digest).await.unwrap();
+         assert!(retrieved.is_some());
+         assert_eq!(retrieved.unwrap(), data);
++
++        // Unauthorized repository must not read another repository's cached blob
++        let denied = cache.get("repo-b", digest).await.unwrap();
++        assert!(denied.is_none());
+     }
+ 
+     #[tokio::test]
+     async fn test_cache_miss() {
+         let (cache, _temp) = create_test_cache().await;
+-        let result = cache.get("sha256:nonexistent").await.unwrap();
++        let result = cache
++            .get(
++                "repo-a",
++                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
++            )
++            .await
++            .unwrap();
+         assert!(result.is_none());
+     }
+ 
+@@ -294,15 +354,15 @@ mod tests {
+         };
+         let cache = BlobCache::new(config).await.unwrap();
+ 
+-        let digest = "sha256:old";
++        let digest = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+         let data = Bytes::from("old data");
+-        cache.put(digest, data).await.unwrap();
++        cache.put("repo-a", digest, data).await.unwrap();
+ 
+         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+ 
+         cache.cleanup().await.unwrap();
+ 
+-        let result = cache.get(digest).await.unwrap();
++        let result = cache.get("repo-a", digest).await.unwrap();
+         assert!(result.is_none());
+     }
+ 
+@@ -313,8 +373,22 @@ mod tests {
+         let data1 = Bytes::from(vec![0u8; 100]);
+         let data2 = Bytes::from(vec![0u8; 200]);
+ 
+-        cache.put("sha256:test1", data1).await.unwrap();
+-        cache.put("sha256:test2", data2).await.unwrap();
++        cache
++            .put(
++                "repo-a",
++                "sha256:1111111111111111111111111111111111111111111111111111111111111111",
++                data1,
++            )
++            .await
++            .unwrap();
++        cache
++            .put(
++                "repo-a",
++                "sha256:2222222222222222222222222222222222222222222222222222222222222222",
++                data2,
++            )
++            .await
++            .unwrap();
+ 
+         let total = *cache.total_size.read().await;
+         assert_eq!(total, 300);
+diff --git a/src/registry.rs b/src/registry.rs
+index 95abfe5..89e4cc8 100644
+--- a/src/registry.rs
++++ b/src/registry.rs
+@@ -1,5 +1,5 @@
+ use crate::auth::{check_repository_access, Claims};
+-use crate::cache::BlobCache;
++use crate::cache::{validate_digest, BlobCache};
+ use crate::config::Config;
+ use crate::error::{ProxyError, Result};
+ use crate::upstream::UpstreamClient;
+@@ -11,6 +11,7 @@ use axum::{
+     Extension, Json,
+ };
+ use serde_json::json;
++use sha2::{Digest, Sha256};
+ use std::sync::Arc;
+ use tracing::{debug, info};
+ 
+@@ -20,6 +21,19 @@ pub struct RegistryState {
+     pub cache: Arc<BlobCache>,
+ }
+ 
++fn verify_blob_digest(expected_digest: &str, data: &[u8]) -> Result<()> {
++    let mut hasher = Sha256::new();
++    hasher.update(data);
++    let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
++    if actual != expected_digest {
++        return Err(ProxyError::Internal(format!(
++            "Upstream blob digest mismatch: expected {}, got {}",
++            expected_digest, actual
++        )));
++    }
++    Ok(())
++}
++
+ pub async fn handle_version_check() -> impl IntoResponse {
+     Json(json!({}))
+ }
+@@ -69,13 +83,14 @@ pub async fn handle_get_blob(
+     );
+ 
+     check_repository_access(&claims, &repository)?;
++    validate_digest(&digest)?;
+ 
+     let resolved = state
+         .config
+         .resolve_repository(&repository)
+         .ok_or_else(|| ProxyError::NotFound(format!("Repository not mapped: {}", repository)))?;
+ 
+-    if let Some(cached_data) = state.cache.get(&digest).await? {
++    if let Some(cached_data) = state.cache.get(&repository, &digest).await? {
+         debug!("Serving blob {} from cache", digest);
+         return Ok(Response::builder()
+             .status(StatusCode::OK)
+@@ -88,8 +103,13 @@ pub async fn handle_get_blob(
+     debug!("Cache miss for blob {}, fetching from upstream", digest);
+ 
+     let blob_data = state.upstream.get_blob(&resolved, &digest).await?;
++    verify_blob_digest(&digest, &blob_data)?;
+ 
+-    if let Err(e) = state.cache.put(&digest, blob_data.clone()).await {
++    if let Err(e) = state
++        .cache
++        .put(&repository, &digest, blob_data.clone())
++        .await
++    {
+         tracing::warn!("Failed to cache blob {}: {}", digest, e);
+     }
+ 
+@@ -112,13 +132,14 @@ pub async fn handle_head_blob(
+     );
+ 
+     check_repository_access(&claims, &repository)?;
++    validate_digest(&digest)?;
+ 
+     let resolved = state
+         .config
+         .resolve_repository(&repository)
+         .ok_or_else(|| ProxyError::NotFound(format!("Repository not mapped: {}", repository)))?;
+ 
+-    if let Some(cached_data) = state.cache.get(&digest).await? {
++    if let Some(cached_data) = state.cache.get(&repository, &digest).await? {
+         debug!("Blob {} found in cache", digest);
+         return Ok(Response::builder()
+             .status(StatusCode::OK)
+@@ -129,6 +150,7 @@ pub async fn handle_head_blob(
+     }
+ 
+     let blob_data = state.upstream.get_blob(&resolved, &digest).await?;
++    verify_blob_digest(&digest, &blob_data)?;
+ 
+     Ok(Response::builder()
+         .status(StatusCode::OK)

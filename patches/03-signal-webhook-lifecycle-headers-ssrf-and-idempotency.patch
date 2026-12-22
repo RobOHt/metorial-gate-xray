@@ -1,0 +1,222 @@
+diff --git a/service/src/queues/send/init.ts b/service/src/queues/send/init.ts
+index bb8f5ed..f301946 100644
+--- a/service/src/queues/send/init.ts
++++ b/service/src/queues/send/init.ts
+@@ -21,6 +21,8 @@ export let newEventQueueProcessor = newEventQueue.process(async data => {
+     where: {
+       tenantOid: event.tenantOid,
+       senderOid: event.senderOid,
++      status: 'active',
++      deletedAt: null,
+ 
+       OR: [{ hasEventTypesFilter: false }, { eventTypes: { has: event.eventType } }],
+ 
+diff --git a/service/src/services/eventDestination.ts b/service/src/services/eventDestination.ts
+index 115ed93..9e133c6 100644
+--- a/service/src/services/eventDestination.ts
++++ b/service/src/services/eventDestination.ts
+@@ -221,6 +221,8 @@ class eventDestinationServiceImpl {
+         name: d.input.name,
+         description: d.input.description,
+ 
++        ...(instance ? { currentInstanceOid: instance.oid } : {}),
++
+         ...(d.input.eventTypes
+           ? {
+               eventTypes: d.input.eventTypes,
+diff --git a/service/src/queues/send/delivery.ts b/service/src/queues/send/delivery.ts
+index a07f3ad..e5d2736 100644
+--- a/service/src/queues/send/delivery.ts
++++ b/service/src/queues/send/delivery.ts
+@@ -102,13 +102,33 @@ export let attemptDeliveryQueueProcessor = attemptDeliveryQueue.process(async da
+ 
+   if (instance.webhook) {
+     try {
+-      let res = await axios.post(instance.webhook.url, body, {
++      let sanitizedCustomHeaders = Object.fromEntries(
++        ((event.headers as [string, string][]) ?? []).filter(([name]) => {
++          let lower = name.toLowerCase();
++          return (
++            !lower.startsWith('metorial-') &&
++            lower !== 'content-type' &&
++            lower !== 'user-agent' &&
++            lower !== 'host' &&
++            lower !== 'content-length' &&
++            lower !== 'transfer-encoding' &&
++            lower !== 'connection'
++          );
++        })
++      );
++
++      let res = await axios.request({
++        method: instance.webhook.method,
++        url: instance.webhook.url,
++        data: body,
+         ...getAxiosSsrfFilter(instance.webhook.url),
+         responseType: 'text',
+         timeout: 10000,
+         validateStatus: () => true,
+         maxRedirects: 5,
+         headers: {
++          ...sanitizedCustomHeaders,
++
+           'Content-Type': 'application/json',
+           'User-Agent': 'Metorial (https://metorial.com)',
+           'Metorial-Webhook-Id': instance.webhook.id,
+@@ -117,15 +137,13 @@ export let attemptDeliveryQueueProcessor = attemptDeliveryQueue.process(async da
+           'Metorial-Signature': signature,
+           'Metorial-Version': '2025-01-01',
+           'Metorial-Delivery-Attempt': String(intent.attemptCount + 1),
+-          'Metorial-Sender': `${event.sender.name} (${event.sender.id})`,
+-
+-          ...Object.fromEntries(event.headers as [string, string][])
++          'Metorial-Sender': `${event.sender.name} (${event.sender.id})`
+         }
+       });
+ 
+       status = res.status >= 200 && res.status < 300 ? 'succeeded' : 'failed';
+       responseStatusCode = res.status;
+-      responseBody = res.data.slice(0, 10_000);
++      responseBody = typeof res.data === 'string' ? res.data.slice(0, 10_000) : '';
+       responseHeaders = Object.entries(res.headers);
+     } catch (e: any) {
+       status = 'failed';
+@@ -161,16 +179,33 @@ export let attemptDeliveryQueueProcessor = attemptDeliveryQueue.process(async da
+   );
+ 
+   if (status === 'succeeded') {
++    await db.eventDeliveryIntent.updateMany({
++      where: { id: intent.id },
++      data: {
++        attemptCount: { increment: 1 },
++        lastAttemptAt: new Date(end)
++      }
++    });
++
+     await intentSucceededQueue.add({
+       intentId: intent.id,
+       errorCode: requestErrorCode!,
+       errorMessage: requestErrorMessage!
+     });
+   } else if (attempt.attemptNumber >= intent.destination.retryMaxAttempts) {
++    await db.eventDeliveryIntent.updateMany({
++      where: { id: intent.id },
++      data: {
++        attemptCount: { increment: 1 },
++        lastAttemptAt: new Date(end)
++      }
++    });
++
+     await intentFailedQueue.add({
+       intentId: intent.id,
+-      errorCode: requestErrorCode!,
+-      errorMessage: requestErrorMessage!
++      errorCode: requestErrorCode ?? `http_${responseStatusCode}`,
++      errorMessage:
++        requestErrorMessage ?? `Webhook returned HTTP status ${responseStatusCode}`
+     });
+   } else {
+     const delaySeconds = calculateRetryDelaySeconds({
+diff --git a/service/src/lib/ssrf.ts b/service/src/lib/ssrf.ts
+index cecc53f..bf0928a 100644
+--- a/service/src/lib/ssrf.ts
++++ b/service/src/lib/ssrf.ts
+@@ -4,11 +4,17 @@ import http from 'http';
+ import https from 'https';
+ import ipaddr from 'ipaddr.js';
+ 
++let BLOCKED_METADATA_IPS = new Set(['168.63.129.16']);
++
+ export let checkIp = (ip: string) => {
+   if (!ipaddr.isValid(ip)) return true;
+ 
+   try {
+     let addr = ipaddr.parse(ip);
++    if (addr.kind() === 'ipv6' && (addr as ipaddr.IPv6).isIPv4MappedAddress()) {
++      addr = (addr as ipaddr.IPv6).toIPv4Address();
++    }
++    if (BLOCKED_METADATA_IPS.has(addr.toString())) return false;
+     let range = addr.range();
+     if (range !== 'unicast') return false; // Private IP Range
+   } catch (err) {
+@@ -18,8 +24,8 @@ export let checkIp = (ip: string) => {
+   return true;
+ };
+ 
+-export let ssrfFilter = (url: URL) => {
+-  let agent = url.protocol === 'https:' ? new https.Agent() : new http.Agent();
++let createSsrfAgent = (protocol: 'http:' | 'https:') => {
++  let agent = protocol === 'https:' ? new https.Agent() : new http.Agent();
+   let oldCreateConnection = (agent as any).createConnection;
+ 
+   (agent as any).createConnection = function (options: any, func: any): any {
+@@ -40,10 +46,12 @@ export let ssrfFilter = (url: URL) => {
+   return agent;
+ };
+ 
+-export let getAxiosSsrfFilter = (url: string) => {
+-  let u = new URL(url);
++export let ssrfFilter = (url: URL) =>
++  createSsrfAgent(url.protocol === 'https:' ? 'https:' : 'http:');
++
++export let getAxiosSsrfFilter = (_url: string) => {
+   return {
+-    httpAgent: ssrfFilter(u),
+-    httpsAgent: ssrfFilter(u)
++    httpAgent: createSsrfAgent('http:'),
++    httpsAgent: createSsrfAgent('https:')
+   };
+ };
+diff --git a/service/src/queues/send/intent.ts b/service/src/queues/send/intent.ts
+index 58e60d6..54a0d57 100644
+--- a/service/src/queues/send/intent.ts
++++ b/service/src/queues/send/intent.ts
+@@ -18,12 +18,13 @@ export let intentSucceededQueueProcessor = intentSucceededQueue.process(async da
+   });
+   if (!intent) throw new QueueRetryError();
+ 
+-  await db.eventDeliveryIntent.updateMany({
+-    where: { id: data.intentId },
++  let updated = await db.eventDeliveryIntent.updateMany({
++    where: { id: data.intentId, status: { notIn: ['delivered', 'failed'] } },
+     data: {
+       status: 'delivered'
+     }
+   });
++  if (updated.count !== 1) return;
+ 
+   await db.event.update({
+     where: { oid: intent.eventOid },
+@@ -50,14 +51,15 @@ export let intentFailedQueueProcessor = intentFailedQueue.process(async data =>
+   });
+   if (!intent) throw new QueueRetryError();
+ 
+-  await db.eventDeliveryIntent.updateMany({
+-    where: { id: data.intentId },
++  let updated = await db.eventDeliveryIntent.updateMany({
++    where: { id: data.intentId, status: { notIn: ['delivered', 'failed'] } },
+     data: {
+       status: 'failed',
+-      errorCode: 'no_destination',
+-      errorMessage: 'No active destination instance found'
++      errorCode: data.errorCode || 'delivery_failed',
++      errorMessage: data.errorMessage || 'Webhook delivery failed'
+     }
+   });
++  if (updated.count !== 1) return;
+ 
+   await db.event.update({
+     where: { oid: intent.eventOid },
+diff --git a/service/src/queues/send/cleanup.ts b/service/src/queues/send/cleanup.ts
+index ec60f47..fbf94c1 100644
+--- a/service/src/queues/send/cleanup.ts
++++ b/service/src/queues/send/cleanup.ts
+@@ -18,7 +18,7 @@ export let eventCleanupQueueProcessor = eventCleanupQueue.process(async data =>
+   if (!event) throw new QueueRetryError();
+ 
+   await db.eventDeliveryIntent.updateMany({
+-    where: { id: data.eventId, status: { notIn: ['delivered', 'failed'] } },
++    where: { eventOid: event.oid, status: { notIn: ['delivered', 'failed'] } },
+     data: { status: 'failed' }
+   });
+ 

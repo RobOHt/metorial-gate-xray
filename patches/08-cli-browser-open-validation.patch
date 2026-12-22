@@ -1,0 +1,80 @@
+diff --git a/internal/browser/browser.go b/internal/browser/browser.go
+index f2148df..c3144df 100644
+--- a/internal/browser/browser.go
++++ b/internal/browser/browser.go
+@@ -2,15 +2,17 @@ package browser
+ 
+ import (
+ 	"fmt"
++	"net/url"
+ 	"os/exec"
+ 	"runtime"
++	"strings"
+ )
+ 
+ func opener() (string, []string, bool) {
+ 	switch runtime.GOOS {
+ 	case "darwin":
+ 		if _, err := exec.LookPath("open"); err == nil {
+-			return "open", nil, true
++			return "open", []string{"--"}, true
+ 		}
+ 	case "linux":
+ 		if _, err := exec.LookPath("xdg-open"); err == nil {
+@@ -25,18 +27,55 @@ func opener() (string, []string, bool) {
+ 	return "", nil, false
+ }
+ 
++func validateTargetURL(target string) (string, error) {
++	if target == "" {
++		return "", fmt.Errorf("invalid browser URL: empty target")
++	}
++	if strings.HasPrefix(target, "-") {
++		return "", fmt.Errorf("invalid browser URL: leading '-' is not allowed")
++	}
++	for _, r := range target {
++		if r < 0x20 || r == 0x7f {
++			return "", fmt.Errorf("invalid browser URL: control characters are not allowed")
++		}
++	}
++
++	parsed, err := url.Parse(target)
++	if err != nil {
++		return "", fmt.Errorf("invalid browser URL: %w", err)
++	}
++
++	scheme := strings.ToLower(parsed.Scheme)
++	if scheme != "http" && scheme != "https" {
++		return "", fmt.Errorf("invalid browser URL: unsupported scheme %q", parsed.Scheme)
++	}
++	if parsed.Host == "" || parsed.Hostname() == "" {
++		return "", fmt.Errorf("invalid browser URL: host is required")
++	}
++	if parsed.User != nil {
++		return "", fmt.Errorf("invalid browser URL: userinfo is not allowed")
++	}
++
++	return parsed.String(), nil
++}
++
+ func Supported() bool {
+ 	_, _, ok := opener()
+ 	return ok
+ }
+ 
+ func Open(target string) error {
++	validated, err := validateTargetURL(target)
++	if err != nil {
++		return err
++	}
++
+ 	command, args, ok := opener()
+ 	if !ok {
+ 		return fmt.Errorf("opening a browser is not supported on this system")
+ 	}
+ 
+-	args = append(args, target)
++	args = append(args, validated)
+ 
+ 	if err := exec.Command(command, args...).Start(); err != nil {
+ 		return fmt.Errorf("failed to open browser: %w", err)

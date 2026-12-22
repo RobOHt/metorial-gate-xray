@@ -1,0 +1,72 @@
+diff --git a/object-store-backends/src/azure.rs b/object-store-backends/src/azure.rs
+index a84ae2a..1f3f616 100644
+--- a/object-store-backends/src/azure.rs
++++ b/object-store-backends/src/azure.rs
+@@ -541,6 +541,7 @@ impl Backend for AzureBackend {
+ 
+         let sas = self
+             .client
++            .blob_client(key)
+             .shared_access_signature(permissions, expiry)
+             .await
+             .map_err(|e| BackendError::Provider(format!("Failed to generate SAS token: {}", e)))?;
+diff --git a/object-store-backends/src/local.rs b/object-store-backends/src/local.rs
+index d4d6c4c..340e29c 100644
+--- a/object-store-backends/src/local.rs
++++ b/object-store-backends/src/local.rs
+@@ -38,8 +38,9 @@ impl LocalBackend {
+     }
+ 
+     fn get_metadata_path(&self, key: &str) -> BackendResult<PathBuf> {
+-        let object_path = self.get_full_path(key)?;
+-        Ok(object_path.with_extension("meta.json"))
++        let mut meta_path = self.get_full_path(key)?.into_os_string();
++        meta_path.push(".meta.json");
++        Ok(PathBuf::from(meta_path))
+     }
+ 
+     async fn read_metadata(&self, key: &str) -> BackendResult<ObjectMetadata> {
+diff --git a/object-store/src/metadata.rs b/object-store/src/metadata.rs
+index 75bb7e8..c1a6985 100644
+--- a/object-store/src/metadata.rs
++++ b/object-store/src/metadata.rs
+@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
+ use std::collections::HashMap;
+ use std::hash::{Hash, Hasher};
+ use std::sync::Arc;
+-use tokio::sync::RwLock;
++use tokio::sync::{Mutex, RwLock};
+ use tracing::{debug, info, warn};
+ 
+ use crate::error::{ServiceError, ServiceResult};
+@@ -78,6 +78,7 @@ impl BucketCache {
+ pub struct MetadataStore {
+     backend: Arc<dyn Backend>,
+     cache: Arc<RwLock<BucketCache>>,
++    lock_mu: Arc<Mutex<()>>,
+ }
+ 
+ impl MetadataStore {
+@@ -85,6 +86,7 @@ impl MetadataStore {
+         let store = Self {
+             backend,
+             cache: Arc::new(RwLock::new(BucketCache::new())),
++            lock_mu: Arc::new(Mutex::new(())),
+         };
+ 
+         store.refresh_cache().await?;
+@@ -350,6 +352,14 @@ impl MetadataStore {
+         owner: &str,
+         ttl_seconds: i64,
+     ) -> ServiceResult<bool> {
++        if resource.is_empty() || resource.contains("..") || resource.starts_with('/') {
++            return Err(ServiceError::LockAcquisition(format!(
++                "Invalid lock resource: {}",
++                resource
++            )));
++        }
++
++        let _guard = self.lock_mu.lock().await;
+         let lock_key = format!("{}/{}", LOCKS_PREFIX, resource);
+         let now = Utc::now();
+         let expires_at = now + chrono::Duration::seconds(ttl_seconds);

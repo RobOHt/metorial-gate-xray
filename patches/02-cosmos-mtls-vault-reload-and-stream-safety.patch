@@ -1,0 +1,303 @@
+diff --git a/internal/util/vault.go b/internal/util/vault.go
+index 8d4e71f..028fd1b 100644
+--- a/internal/util/vault.go
++++ b/internal/util/vault.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/pem"
+ 	"fmt"
+ 	"os"
++	"sync/atomic"
+ 	"time"
+ 
+ 	vault "github.com/hashicorp/vault/api"
+@@ -13,14 +14,15 @@ import (
+ )
+ 
+ type VaultCertManager struct {
+-	client   *vault.Client
+-	pkiPath  string
+-	role     string
+-	hostname string
+-	certPath string
+-	keyPath  string
+-	caPath   string
+-	ttl      string
++	client      *vault.Client
++	pkiPath     string
++	role        string
++	hostname    string
++	certPath    string
++	keyPath     string
++	caPath      string
++	ttl         string
++	currentCert atomic.Pointer[tls.Certificate]
+ }
+ 
+ type VaultCertConfig struct {
+@@ -91,9 +93,22 @@ func (v *VaultCertManager) ObtainCertificate() error {
+ 		return fmt.Errorf("failed to issue certificate: %w", err)
+ 	}
+ 
+-	cert := secret.Data["certificate"].(string)
+-	key := secret.Data["private_key"].(string)
+-	ca := secret.Data["issuing_ca"].(string)
++	if secret == nil || secret.Data == nil {
++		return fmt.Errorf("vault returned empty certificate response")
++	}
++
++	cert, ok := secret.Data["certificate"].(string)
++	if !ok || cert == "" {
++		return fmt.Errorf("vault response missing certificate field")
++	}
++	key, ok := secret.Data["private_key"].(string)
++	if !ok || key == "" {
++		return fmt.Errorf("vault response missing private_key field")
++	}
++	ca, ok := secret.Data["issuing_ca"].(string)
++	if !ok || ca == "" {
++		return fmt.Errorf("vault response missing issuing_ca field")
++	}
+ 
+ 	if err := os.WriteFile(v.certPath, []byte(cert), 0644); err != nil {
+ 		return fmt.Errorf("failed to write certificate: %w", err)
+@@ -155,8 +170,23 @@ func (v *VaultCertManager) RenewCertificate() error {
+ 		return fmt.Errorf("failed to renew certificate: %w", err)
+ 	}
+ 
+-	cert := secret.Data["certificate"].(string)
+-	key := secret.Data["private_key"].(string)
++	if secret == nil || secret.Data == nil {
++		return fmt.Errorf("vault returned empty certificate renewal response")
++	}
++
++	cert, ok := secret.Data["certificate"].(string)
++	if !ok || cert == "" {
++		return fmt.Errorf("vault renewal response missing certificate field")
++	}
++	key, ok := secret.Data["private_key"].(string)
++	if !ok || key == "" {
++		return fmt.Errorf("vault renewal response missing private_key field")
++	}
++
++	renewedPair, err := tls.X509KeyPair([]byte(cert), []byte(key))
++	if err != nil {
++		return fmt.Errorf("failed to parse renewed certificate pair: %w", err)
++	}
+ 
+ 	if err := os.WriteFile(tmpCertPath, []byte(cert), 0644); err != nil {
+ 		return fmt.Errorf("failed to write temporary certificate: %w", err)
+@@ -174,7 +204,9 @@ func (v *VaultCertManager) RenewCertificate() error {
+ 		return fmt.Errorf("failed to replace private key: %w", err)
+ 	}
+ 
+-	log.Info("Certificate renewed successfully")
++	v.currentCert.Store(&renewedPair)
++
++	log.Info("Certificate renewed and hot-reloaded successfully")
+ 	return nil
+ }
+ 
+@@ -194,11 +226,27 @@ func (v *VaultCertManager) LoadTLSConfig() (*tls.Config, error) {
+ 		return nil, fmt.Errorf("failed to append CA certificate")
+ 	}
+ 
++	v.currentCert.Store(&cert)
++
+ 	return &tls.Config{
+-		Certificates: []tls.Certificate{cert},
+-		RootCAs:      caCertPool,
+-		ClientCAs:    caCertPool,
+-		MinVersion:   tls.VersionTLS12,
++		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
++			current := v.currentCert.Load()
++			if current == nil {
++				return nil, fmt.Errorf("no server certificate loaded")
++			}
++			return current, nil
++		},
++		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
++			current := v.currentCert.Load()
++			if current == nil {
++				return nil, fmt.Errorf("no client certificate loaded")
++			}
++			return current, nil
++		},
++		RootCAs:    caCertPool,
++		ClientCAs:  caCertPool,
++		ClientAuth: tls.RequireAndVerifyClientCert,
++		MinVersion: tls.VersionTLS12,
+ 	}, nil
+ }
+ 
+@@ -236,6 +284,7 @@ func LoadTLSConfigFromFiles(certPath, keyPath, caPath string) (*tls.Config, erro
+ 		Certificates: []tls.Certificate{cert},
+ 		RootCAs:      caCertPool,
+ 		ClientCAs:    caCertPool,
++		ClientAuth:   tls.RequireAndVerifyClientCert,
+ 		MinVersion:   tls.VersionTLS12,
+ 	}, nil
+ }
+diff --git a/internal/controller/grpc/server.go b/internal/controller/grpc/server.go
+index 50905db..102bf78 100644
+--- a/internal/controller/grpc/server.go
++++ b/internal/controller/grpc/server.go
+@@ -12,10 +12,23 @@ import (
+ 	pb "github.com/metorial/fleet/cosmos/internal/proto"
+ 	log "github.com/sirupsen/logrus"
+ 	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/credentials"
+ 	"google.golang.org/grpc/peer"
++	"google.golang.org/grpc/status"
+ )
+ 
++type agentStream struct {
++	stream pb.CosmosController_StreamAgentMessagesServer
++	sendMu sync.Mutex
++}
++
++func (a *agentStream) Send(msg *pb.ControllerMessage) error {
++	a.sendMu.Lock()
++	defer a.sendMu.Unlock()
++	return a.stream.Send(msg)
++}
++
+ type Server struct {
+ 	pb.UnimplementedCosmosControllerServer
+ 
+@@ -25,7 +38,7 @@ type Server struct {
+ 	grpcServer *grpc.Server
+ 
+ 	streamsMu sync.RWMutex
+-	streams   map[string]pb.CosmosController_StreamAgentMessagesServer
++	streams   map[string]*agentStream
+ }
+ 
+ type ServerConfig struct {
+@@ -39,7 +52,7 @@ func NewServer(config *ServerConfig) *Server {
+ 		db:        config.DB,
+ 		port:      config.Port,
+ 		tlsConfig: config.TLSConfig,
+-		streams:   make(map[string]pb.CosmosController_StreamAgentMessagesServer),
++		streams:   make(map[string]*agentStream),
+ 	}
+ }
+ 
+@@ -52,9 +65,11 @@ func (s *Server) Start() error {
+ 	var opts []grpc.ServerOption
+ 
+ 	if s.tlsConfig != nil {
+-		creds := credentials.NewTLS(s.tlsConfig)
++		tlsCfg := s.tlsConfig.Clone()
++		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
++		creds := credentials.NewTLS(tlsCfg)
+ 		opts = append(opts, grpc.Creds(creds))
+-		log.Info("gRPC server using TLS")
++		log.Info("gRPC server using mTLS")
+ 	}
+ 
+ 	s.grpcServer = grpc.NewServer(opts...)
+@@ -85,40 +100,44 @@ func (s *Server) StreamAgentMessages(stream pb.CosmosController_StreamAgentMessa
+ 	ctx := stream.Context()
+ 
+ 	var hostname string
+-	p, ok := peer.FromContext(ctx)
+-	if ok && s.tlsConfig != nil {
+-		if tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo); ok {
+-			if len(tlsInfo.State.PeerCertificates) > 0 {
+-				hostname = tlsInfo.State.PeerCertificates[0].Subject.CommonName
+-				log.WithField("hostname", hostname).Info("Agent connected with mTLS")
+-			}
++	if s.tlsConfig != nil {
++		p, ok := peer.FromContext(ctx)
++		if !ok {
++			return status.Error(codes.Unauthenticated, "missing peer context")
++		}
++		tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
++		if !ok || len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.PeerCertificates) == 0 {
++			return status.Error(codes.Unauthenticated, "valid client certificate required")
++		}
++		hostname = tlsInfo.State.PeerCertificates[0].Subject.CommonName
++		if hostname == "" {
++			return status.Error(codes.Unauthenticated, "client certificate missing common name")
+ 		}
++		log.WithField("hostname", hostname).Info("Agent connected with mTLS")
+ 	}
+ 
+-	if hostname == "" {
+-		log.Warn("Agent connected without valid certificate, waiting for heartbeat")
++	wrappedStream := &agentStream{stream: stream}
++	if hostname != "" {
++		s.registerStream(hostname, wrappedStream)
+ 	}
+ 
+ 	for {
+ 		msg, err := stream.Recv()
+ 		if err == io.EOF {
+ 			log.WithField("hostname", hostname).Info("Agent stream closed")
+-			s.removeStream(hostname)
++			s.removeStream(hostname, wrappedStream)
+ 			return nil
+ 		}
+ 		if err != nil {
+ 			log.WithError(err).WithField("hostname", hostname).Warn("Error receiving message from agent")
+-			s.removeStream(hostname)
++			s.removeStream(hostname, wrappedStream)
+ 			return err
+ 		}
+ 
+-		if hostname == "" && msg.Hostname != "" {
++		if s.tlsConfig == nil && hostname == "" && msg.Hostname != "" {
+ 			hostname = msg.Hostname
+ 			log.WithField("hostname", hostname).Info("Agent identified via heartbeat")
+-		}
+-
+-		if hostname != "" {
+-			s.registerStream(hostname, stream)
++			s.registerStream(hostname, wrappedStream)
+ 		}
+ 
+ 		if err := s.handleAgentMessage(hostname, msg); err != nil {
+@@ -351,7 +370,7 @@ func (s *Server) handleLogChunk(hostname string, logChunk *pb.LogChunk) error {
+ 	return s.db.SaveComponentLog(componentLog)
+ }
+ 
+-func (s *Server) registerStream(hostname string, stream pb.CosmosController_StreamAgentMessagesServer) {
++func (s *Server) registerStream(hostname string, stream *agentStream) {
+ 	s.streamsMu.Lock()
+ 	defer s.streamsMu.Unlock()
+ 
+@@ -362,11 +381,15 @@ func (s *Server) registerStream(hostname string, stream pb.CosmosController_Stre
+ 	s.streams[hostname] = stream
+ }
+ 
+-func (s *Server) removeStream(hostname string) {
++func (s *Server) removeStream(hostname string, target *agentStream) {
++	if hostname == "" {
++		return
++	}
++
+ 	s.streamsMu.Lock()
+ 	defer s.streamsMu.Unlock()
+ 
+-	if _, exists := s.streams[hostname]; exists {
++	if current, exists := s.streams[hostname]; exists && current == target {
+ 		delete(s.streams, hostname)
+ 		log.WithField("hostname", hostname).Info("Removed agent stream")
+ 	}
+@@ -375,13 +398,14 @@ func (s *Server) removeStream(hostname string) {
+ func (s *Server) SendDeployment(hostname string, deployment *pb.ComponentDeployment) error {
+ 	s.streamsMu.RLock()
+ 	stream, exists := s.streams[hostname]
++	totalStreams := len(s.streams)
+ 	s.streamsMu.RUnlock()
+ 
+ 	log.WithFields(log.Fields{
+ 		"hostname":      hostname,
+ 		"component":     deployment.ComponentName,
+ 		"stream_exists": exists,
+-		"total_streams": len(s.streams),
++		"total_streams": totalStreams,
+ 	}).Info("Attempting to send deployment to agent")
+ 
+ 	if !exists {
