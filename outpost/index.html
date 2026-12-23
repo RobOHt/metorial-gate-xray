@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Outpost and batched tool calls</title>
+    <meta name="description" content="Runs Metorial Outpost's real MCP adapter in your browser, before and after a fix for batched and compressed tool calls." />
+    <link rel="icon" href="data:," />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #fbfbfa; --panel: #ffffff; --ink: #1b1d21; --soft: #5b616b; --line: #dfe1e5; --code: #f4f5f6;
+        --bad: #b3261e; --bad-bg: #fdf1f0; --good: #1c6b3c; --good-bg: #eff8f2; --link: #1f5fbf;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #131417; --panel: #1b1d21; --ink: #eceef1; --soft: #a2a8b3; --line: #32363d; --code: #15171a;
+          --bad: #ff9a91; --bad-bg: #331b1a; --good: #86d9a5; --good-bg: #17291e; --link: #8ab8ff;
+        }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      main { max-width: 940px; margin: 0 auto; padding: 48px 20px 64px; }
+      h1 { font-size: clamp(1.6rem, 4.5vw, 2.15rem); line-height: 1.2; letter-spacing: -0.015em; margin: 0 0 12px; text-wrap: balance; }
+      h2 { font-size: 1rem; margin: 0; }
+      p { margin: 0 0 14px; max-width: 68ch; }
+      a { color: var(--link); }
+      code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86em; }
+      pre { margin: 0; padding: 14px 16px; background: var(--code); border: 1px solid var(--line); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+      .source { color: var(--soft); font-size: 0.9rem; margin-bottom: 10px; }
+      .shapes { display: flex; flex-wrap: wrap; gap: 8px; margin: 26px 0 14px; }
+      .shapes button { font: inherit; font-size: 0.95rem; padding: 9px 16px; min-height: 44px; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+      .shapes button:hover { border-color: var(--soft); }
+      .shapes button[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+      :focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+      .results { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 16px; margin: 16px 0 34px; }
+      .result { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; min-width: 0; }
+      .version { color: var(--soft); font-size: 0.88rem; margin: 2px 0 14px; }
+      .verdict { font-weight: 650; padding: 11px 14px; border-radius: 8px; margin: 0 0 14px; }
+      .verdict.ran { color: var(--bad); background: var(--bad-bg); }
+      .verdict.stopped { color: var(--good); background: var(--good-bg); }
+      dl { display: grid; grid-template-columns: 1fr auto; gap: 7px 16px; margin: 0 0 14px; font-size: 0.93rem; }
+      dt { color: var(--soft); }
+      dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+      .notes h2 { margin: 26px 0 6px; }
+      .notes p { color: var(--soft); }
+      .notes code { color: var(--ink); }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="source">Metorial Gate X-Ray, running metorial/outpost at commit <a href="https://github.com/metorial/outpost/tree/a664c95">a664c95</a></p>
+      <h1>A blocked tool still runs when the call arrives in a batch</h1>
+      <p>
+        Outpost's <a href="https://github.com/metorial/outpost/blob/a664c95/apps/mcp-proxy/examples/04-block-dangerous-tool.ts">example 04</a>
+        blocks <code>delete_database</code> before the request leaves your network. Send the same call in three shapes and see which ones get through.
+      </p>
+
+      <div class="shapes" role="group" aria-label="How the call is sent">
+        <button type="button" data-shape="single" aria-pressed="false">On its own</button>
+        <button type="button" data-shape="batch" aria-pressed="true">Inside a batch</button>
+        <button type="button" data-shape="gzip" aria-pressed="false">Gzipped</button>
+      </div>
+      <pre id="request" aria-label="Request sent to Outpost"></pre>
+
+      <div class="results" aria-live="polite">
+        <section class="result" id="head"><h2>Outpost today</h2><p class="version">a664c95, unmodified</p><div class="outcome">Loading</div></section>
+        <section class="result" id="fixed"><h2>With the fix</h2><p class="version">a664c95 plus <a href="https://github.com/RobOHt/metorial-gate-xray/blob/main/outpost-live/refuse-batch-and-gzip.patch">the diff</a></p><div class="outcome">Loading</div></section>
+      </div>
+
+      <div class="notes">
+        <h2>Why it happens</h2>
+        <p>
+          <code>classifyRequest</code> only recognises a single JSON-RPC object. An array or a gzipped body falls through to
+          <code>passthrough</code>, which forwards the bytes upstream without running any middleware.
+        </p>
+        <h2>What this page runs</h2>
+        <p>
+          Outpost's own TypeScript, bundled for the browser, with the middleware from example 04. The MCP server behind it is a stand in
+          built with the official SDK, which accepts batches. I have not tested Metorial's hosted endpoint, so this shows what Outpost
+          forwards and not what the platform does with it. The stand in also unzips gzipped bodies. A server that does not would answer 400,
+          and the middleware is skipped either way.
+        </p>
+        <h2>What the fix does</h2>
+        <p>
+          It refuses both shapes on the connect routes and leaves everything else alone. MCP dropped batching in its
+          <a href="https://modelcontextprotocol.io/specification/2025-06-18/changelog">June 2025 revision</a>. All 553 existing Outpost
+          tests pass with it, along with 5 new ones, and 4 of those fail without it.
+        </p>
+        <p><a href="https://github.com/RobOHt/metorial-gate-xray/tree/main/outpost-live">Source for this page</a> by <a href="https://github.com/RobOHt">Robin Zhong</a>. Outpost is Apache 2.0, and its <a href="./OUTPOST-LICENSE.txt">license</a> is included here.</p>
+      </div>
+    </main>
+    <script type="module" src="./page.js"></script>
+  </body>
+</html>
