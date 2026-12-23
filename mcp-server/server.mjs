@@ -161,7 +161,7 @@ function auditOutpostRequest(args = {}) {
   const findings = [];
   if (mcpPath && headClassification.kind === 'passthrough' && patchedClassification.kind !== 'passthrough') {
     if (!headers['authorization']) {
-      findings.push('MIDDLEWARE_BYPASS: Request without Authorization header bypassed MCP middleware on HEAD via passthrough.');
+      findings.push('AS_DESIGNED: No Authorization header, so HEAD forwards the request with no middleware. Outpost tests assert this and expect upstream to answer 401.');
     }
     if (hasUnsupportedContentEncoding(headers['content-encoding'])) {
       findings.push(`MIDDLEWARE_BYPASS: Content-Encoding "${headers['content-encoding']}" caused JSON.parse failure and fell back to passthrough on HEAD.`);

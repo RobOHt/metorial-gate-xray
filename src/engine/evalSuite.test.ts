@@ -165,7 +165,7 @@ describe('Outpost engine (metorial/outpost@a664c95)', () => {
       'patched',
     );
     expect(authHead.accessGranted).toBe(true);
-    expect(authHead.corsAllowedOrigin).toBe('https://app.metorial.com.evil.test');
+    expect(authHead.corsAllowedOrigin).toBeNull();
     expect(authPatched.accessGranted).toBe(false);
     expect(authPatched.corsAllowedOrigin).toBeNull();
     expect(authPatched.varyOriginSet).toBe(true);
@@ -412,7 +412,7 @@ describe('60-case verification and cross-language parity suite', () => {
     expect(summary.canonicalDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(summary.canonicalDigest).toBe(EXPECTED_PARITY_SHA256);
     expect(summary.canonicalDigest).toBe(
-      'c7ac3f0bb0db4c5ac87daaeffd89bc4b0098338b394c1f0aef7b47ab853a743d',
+      'f93ad5a834f34f0ada2de9c68505b237ed69740a7000d83be42c285a3f1bf06c',
     );
   });
 });

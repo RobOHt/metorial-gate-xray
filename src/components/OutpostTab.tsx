@@ -260,8 +260,8 @@ export function OutpostTab({ mode }: { mode: EngineMode }) {
     <div className="space-y-5">
       {/* One-click Attack Presets */}
       <PanelCard
-        title="One-Click Verified Outpost Attack Presets (metorial/outpost@a664c95)"
-        subtitle="Every preset maps to an exact zero-reported bug in Metorial's Apache-2.0 on-prem MCP proxy. Click any preset, then toggle HEAD vs Patched above."
+        title="Outpost Request Presets (metorial/outpost@a664c95)"
+        subtitle="Click any preset, then toggle HEAD vs Patched above. Patched shows proposed behaviour, and the tested diff covers batches and compressed bodies only."
       >
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {OUTPOST_PRESETS.map((preset) => (

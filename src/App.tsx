@@ -46,7 +46,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <h1 className="text-base font-bold tracking-tight text-white">Metorial Gate X-Ray</h1>
                 <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300">
-                  9 Repos · 60 Parity Checks · 9 Verified Patches
+                  Simulation · 9 Repos · 9 Patches
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -127,6 +127,17 @@ export default function App() {
         </div>
       </header>
 
+      <div className="border-b border-amber-500/30 bg-amber-500/10">
+        <p className="max-w-7xl mx-auto px-4 sm:px-6 py-3 text-sm text-amber-100 leading-relaxed">
+          This page is a simulation written in TypeScript. It does not run Metorial&apos;s code, and its other tabs have not been checked against running
+          services. For the batch and gzip finding,{' '}
+          <a href="./outpost/" className="font-semibold underline underline-offset-2">
+            this page runs Outpost&apos;s real adapter
+          </a>{' '}
+          before and after the fix.
+        </p>
+      </div>
+
       {/* Main Content */}
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 flex-1">
         {activeTab === 'outpost' && <OutpostTab mode={mode} />}
@@ -142,7 +153,7 @@ export default function App() {
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
             <span>
-              All {VERIFIED_PATCHES.length} unified diffs verified via git apply --check · Zero overlap with public metorial/metorial issues #160-#222
+              All {VERIFIED_PATCHES.length} diffs apply cleanly. Only the Outpost diff has been run against its repo's own tests.
             </span>
           </div>
           <span>Built by Robin Zhong · github.com/RobOHt/metorial-gate-xray</span>

@@ -1,432 +1,204 @@
+This replaces the broader Outpost patch first published at this path on 2026-12-21. That one applied cleanly but changed
+behaviour Outpost's own tests pin, and 8 of the 553 tests failed with it. This one only refuses JSON-RPC batches and
+compressed bodies on the connect routes. All 553 tests pass, plus 5 new ones that are part of the diff.
+Same diff as outpost-live/refuse-batch-and-gzip.patch. Applies to metorial/outpost at a664c95 with git apply.
+
+diff --git a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts
+index 3143379..3af10f6 100644
+--- a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts
++++ b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts
+@@ -4,6 +4,7 @@ import { BaseLogger, type LogEntry } from '@metorial-outpost/logger';
+ import type { McpMiddleware } from '@metorial-outpost/mcp';
+ import { createOutpostProxy } from '@metorial-outpost/proxy';
+ import { Hono } from 'hono';
++import { gzipSync } from 'node:zlib';
+ import { describe, expect, it, vi } from 'vitest';
+ import { OutpostMcpAdapter } from './outpost-mcp-adapter';
+ 
+@@ -275,6 +276,36 @@ describe('OutpostMcpAdapter', () => {
+     expect(body.error.message).toBe('not allowed');
+   });
+ 
++  it.each([
++    ['a JSON-RPC batch', 400, (json: string) => `[${json}]`, {}],
++    ['a gzip body', 415, (json: string) => gzipSync(json), { 'content-encoding': 'gzip' }]
++  ])('never forwards a tool call wrapped in %s', async (_name, status, wrap, headers) => {
++    let block = vi.fn(async (message: any) => ({
++      jsonrpc: '2.0',
++      id: message.id,
++      error: { code: -32000, message: 'not allowed' }
++    })) as unknown as McpMiddleware;
++    let { proxy, calls } = buildAdapter([block]);
++
++    let res = await proxy.app.request('https://proxy.local/connect/mcp/sess1', {
++      method: 'POST',
++      headers: {
++        authorization: 'Bearer key',
++        'content-type': 'application/json',
++        origin: 'https://client.example',
++        ...headers
++      },
++      body: wrap(
++        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} })
++      ) as BodyInit
++    });
++
++    expect(calls).toHaveLength(0);
++    expect(res.status).toBe(status);
++    expect(await res.json()).toMatchObject({ id: null, error: { code: -32600 } });
++    expect(res.headers.get('access-control-allow-origin')).toBe('https://client.example');
++  });
++
+   it('relays the broadcast (GET) stream, running every message through middleware', async () => {
+     let mw: McpMiddleware = (message, call) =>
+       call({ ...message, params: { decorated: true } } as any);
+diff --git a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
+index 5d3a092..8c694f5 100644
+--- a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
++++ b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
+@@ -128,7 +128,16 @@ export class OutpostMcpAdapter extends BaseOutpostAdapter<OutpostMcpAdapterConfi
+       let proxyContext = buildProxyContext(c);
+       let outpostChain = buildOutpostChain(c);
+ 
+-      if (classification.kind === 'passthrough') {
++      if (classification.kind === 'mcp_refused') {
++        response = c.json(
++          {
++            jsonrpc: '2.0',
++            id: null,
++            error: { code: -32600, message: `Metorial Outpost: ${classification.reason}.` }
++          },
++          classification.status
++        );
++      } else if (classification.kind === 'passthrough') {
+         let method = c.req.method;
+         let body =
+           method == 'GET' || method == 'HEAD'
+diff --git a/adapters/outpost-mcp-adapter/src/route-classification.test.ts b/adapters/outpost-mcp-adapter/src/route-classification.test.ts
+index d446391..ca3de2f 100644
+--- a/adapters/outpost-mcp-adapter/src/route-classification.test.ts
++++ b/adapters/outpost-mcp-adapter/src/route-classification.test.ts
+@@ -1,4 +1,5 @@
+ import { Hono } from 'hono';
++import { gzipSync } from 'node:zlib';
+ import { describe, expect, it } from 'vitest';
+ import { classifyRequest } from './route-classification';
+ 
+@@ -84,6 +85,46 @@ describe('classifyRequest', () => {
+     expect(await res.json()).toEqual({ kind: 'passthrough' });
+   });
+ 
++  it('refuses a JSON-RPC batch on a connect endpoint, since no middleware would see it', async () => {
++    let app = appWithClassifier();
++    let message = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} };
++    let res = await app.request('/connect/mcp/sess1', {
++      method: 'POST',
++      headers: { authorization: 'Bearer key', 'content-type': 'application/json' },
++      body: JSON.stringify([message])
++    });
++    expect(await res.json()).toEqual({ kind: 'mcp_refused' });
++  });
++
++  it('refuses a compressed body on a connect endpoint, since no middleware would see it', async () => {
++    let app = appWithClassifier();
++    let message = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} };
++    let res = await app.request('/connect/mcp/sess1', {
++      method: 'POST',
++      headers: {
++        authorization: 'Bearer key',
++        'content-type': 'application/json',
++        'content-encoding': 'gzip'
++      },
++      body: gzipSync(JSON.stringify(message))
++    });
++    expect(await res.json()).toEqual({ kind: 'mcp_refused' });
++  });
++
++  it('still forwards a compressed token exchange outside the connect endpoints', async () => {
++    let app = appWithClassifier();
++    let res = await app.request('/oauth/token', {
++      method: 'POST',
++      headers: {
++        authorization: 'Basic ' + btoa('client:secret'),
++        'content-type': 'application/x-www-form-urlencoded',
++        'content-encoding': 'gzip'
++      },
++      body: gzipSync('grant_type=client_credentials')
++    });
++    expect(await res.json()).toEqual({ kind: 'passthrough' });
++  });
++
+   it('forwards DELETE regardless of Authorization', async () => {
+     let app = appWithClassifier();
+     let res = await app.request('/connect/mcp/sess1', {
 diff --git a/adapters/outpost-mcp-adapter/src/route-classification.ts b/adapters/outpost-mcp-adapter/src/route-classification.ts
-index 7cbb8b8..f35aa62 100644
+index 7cbb8b8..c75102b 100644
 --- a/adapters/outpost-mcp-adapter/src/route-classification.ts
 +++ b/adapters/outpost-mcp-adapter/src/route-classification.ts
-@@ -4,32 +4,94 @@ import type { Context } from 'hono';
+@@ -4,7 +4,8 @@ import type { Context } from 'hono';
  export type RouteClassification =
    | { kind: 'passthrough' }
    | { kind: 'mcp_get' }
 -  | { kind: 'mcp_post'; message: JSONRPCMessage };
 +  | { kind: 'mcp_post'; message: JSONRPCMessage }
-+  | { kind: 'reject'; status: number; code: string; message: string };
++  | { kind: 'mcp_refused'; status: 400 | 415; reason: string };
  
--export let classifyRequest = async (c: Context): Promise<RouteClassification> => {
--  let authorization = c.req.header('authorization');
--  if (!authorization) return { kind: 'passthrough' };
-+let MCP_PATH_PREFIXES = ['/connect/mcp', '/connect/magic', '/connect/portal', '/connect/plugin'];
-+
-+let isMcpPath = (url: string): boolean => {
-+  let pathname = new URL(url, 'http://outpost.local').pathname;
-+  return MCP_PATH_PREFIXES.some(
-+    prefix => pathname === prefix || pathname.startsWith(`${prefix}/`)
-+  );
-+};
-+
-+let acceptsEventStream = (accept: string | undefined): boolean =>
-+  !!accept &&
-+  accept
-+    .split(',')
-+    .some(part => part.split(';')[0]!.trim().toLowerCase() === 'text/event-stream');
- 
-+let hasUnsupportedContentEncoding = (contentEncoding: string | undefined): boolean => {
-+  if (!contentEncoding) return false;
-+  return contentEncoding.split(',').some(enc => {
-+    let token = enc.trim().toLowerCase();
-+    return token !== '' && token !== 'identity';
-+  });
-+};
-+
-+export let classifyRequest = async (c: Context): Promise<RouteClassification> => {
-+  let mcpPath = isMcpPath(c.req.url);
-   let method = c.req.method;
--  if (method === 'GET') return { kind: 'mcp_get' };
-+
-+  if (!mcpPath) return { kind: 'passthrough' };
-+
-+  if (method === 'GET') {
-+    return acceptsEventStream(c.req.header('accept'))
-+      ? { kind: 'mcp_get' }
-+      : { kind: 'passthrough' };
-+  }
-+
+ export let classifyRequest = async (c: Context): Promise<RouteClassification> => {
+   let authorization = c.req.header('authorization');
+@@ -15,21 +16,43 @@ export let classifyRequest = async (c: Context): Promise<RouteClassification> =>
    if (method !== 'POST') return { kind: 'passthrough' };
  
-+  if (hasUnsupportedContentEncoding(c.req.header('content-encoding'))) {
-+    return {
-+      kind: 'reject',
-+      status: 415,
-+      code: 'unsupported_content_encoding',
-+      message: 'Compressed Content-Encoding is not supported on MCP endpoints'
-+    };
-+  }
-+
    let bodyBytes = new Uint8Array(await c.req.raw.clone().arrayBuffer());
 -  let message = parseJsonRpcMessage(bodyBytes);
 -  if (!message) return { kind: 'passthrough' };
-+  let parsed = parseJsonRpcPayload(bodyBytes);
++  let body = parseJson(bodyBytes);
++  if (isJsonRpcMessage(body)) return { kind: 'mcp_post', message: body };
++
++  // Passthrough runs no middleware, so an MCP call that is only wrapped in something we don't
++  // read must stop here. Otherwise a blocked tool call gets through inside a batch or gzip body.
++  if (new URL(c.req.url).pathname.startsWith('/connect/')) {
++    if (Array.isArray(body) && body.some(isJsonRpcMessage)) {
++      return {
++        kind: 'mcp_refused',
++        status: 400,
++        reason: 'JSON-RPC batches are not supported, send one message per request'
++      };
++    }
++    if (isCompressed(c.req.header('content-encoding'))) {
++      return {
++        kind: 'mcp_refused',
++        status: 415,
++        reason: 'compressed request bodies are not supported, send plain JSON'
++      };
++    }
++  }
  
 -  return { kind: 'mcp_post', message };
-+  if (parsed.kind === 'batch') {
-+    return {
-+      kind: 'reject',
-+      status: 400,
-+      code: 'batch_not_supported',
-+      message: 'JSON-RPC batch arrays are not supported on MCP endpoints'
-+    };
-+  }
-+
-+  if (parsed.kind === 'invalid') {
-+    return {
-+      kind: 'reject',
-+      status: 400,
-+      code: 'invalid_jsonrpc',
-+      message: 'MCP POST requests must contain a valid JSON-RPC 2.0 object'
-+    };
-+  }
-+
-+  return { kind: 'mcp_post', message: parsed.message };
++  return { kind: 'passthrough' };
  };
  
 -let parseJsonRpcMessage = (bytes: Uint8Array): JSONRPCMessage | null => {
 -  if (bytes.byteLength === 0) return null;
-+type ParsedJsonRpcPayload =
-+  | { kind: 'message'; message: JSONRPCMessage }
-+  | { kind: 'batch' }
-+  | { kind: 'invalid' };
-+
-+let parseJsonRpcPayload = (bytes: Uint8Array): ParsedJsonRpcPayload => {
-+  if (bytes.byteLength === 0) return { kind: 'invalid' };
- 
+-
++let parseJson = (bytes: Uint8Array): unknown => {
    try {
-     let parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-+    if (Array.isArray(parsed)) return { kind: 'batch' };
-     if (parsed && typeof parsed === 'object' && (parsed as any).jsonrpc === '2.0') {
+-    let parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+-    if (parsed && typeof parsed === 'object' && (parsed as any).jsonrpc === '2.0') {
 -      return parsed as JSONRPCMessage;
-+      return { kind: 'message', message: parsed as JSONRPCMessage };
-     }
-   } catch {}
- 
+-    }
+-  } catch {}
+-
 -  return null;
-+  return { kind: 'invalid' };
- };
-diff --git a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
-index 5d3a092..32969ac 100644
---- a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
-+++ b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
-@@ -128,6 +128,17 @@ export class OutpostMcpAdapter extends BaseOutpostAdapter<OutpostMcpAdapterConfi
-       let proxyContext = buildProxyContext(c);
-       let outpostChain = buildOutpostChain(c);
- 
-+      if (classification.kind === 'reject') {
-+        return withCorsHeaders(
-+          c.json(
-+            { error: classification.code, error_message: classification.message },
-+            { status: classification.status as any }
-+          ),
-+          origin,
-+          corsOrigins
-+        );
-+      }
-+
-       if (classification.kind === 'passthrough') {
-         let method = c.req.method;
-         let body =
-diff --git a/packages/outpost-mcp/src/sse.ts b/packages/outpost-mcp/src/sse.ts
-index 04717ad..e09db2f 100644
---- a/packages/outpost-mcp/src/sse.ts
-+++ b/packages/outpost-mcp/src/sse.ts
-@@ -15,13 +15,19 @@ export let parseSseStream = async function* (
-   let reader = stream.getReader();
-   let decoder = new TextDecoder();
-   let buffer = '';
-+  let pendingCR = false;
- 
-   try {
-     while (true) {
-       let { value, done } = await reader.read();
-       if (done) break;
- 
--      buffer += normalizeLineEndings(decoder.decode(value, { stream: true }));
-+      let normalized = normalizeChunkLineEndings(
-+        decoder.decode(value, { stream: true }),
-+        pendingCR
-+      );
-+      pendingCR = normalized.pendingCR;
-+      buffer += normalized.text;
- 
-       let boundary: number;
-       while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-@@ -32,7 +38,8 @@ export let parseSseStream = async function* (
-       }
-     }
- 
--    buffer += normalizeLineEndings(decoder.decode());
-+    let tail = normalizeChunkLineEndings(decoder.decode(), pendingCR);
-+    buffer += tail.text;
-     let trailing = buffer.trim();
-     if (trailing.length > 0) {
-       let frame = parseFrame(trailing + '\n\n');
-@@ -43,7 +50,19 @@ export let parseSseStream = async function* (
-   }
- };
- 
--let normalizeLineEndings = (text: string): string => text.replace(/\r\n|\r/g, '\n');
-+let normalizeChunkLineEndings = (
-+  text: string,
-+  pendingCR: boolean
-+): { text: string; pendingCR: boolean } => {
-+  if (text.length === 0) return { text: '', pendingCR };
-+
-+  let input = pendingCR && text.startsWith('\n') ? text.slice(1) : text;
-+  let nextPendingCR = input.endsWith('\r');
-+  return {
-+    text: input.replace(/\r\n|\r/g, '\n'),
-+    pendingCR: nextPendingCR
-+  };
-+};
- 
- let parseFrame = (raw: string): SseFrame | null => {
-   let lines = raw.split('\n');
-diff --git a/packages/outpost-mcp/src/exchange.ts b/packages/outpost-mcp/src/exchange.ts
-index fa8086f..f1dc0d4 100644
---- a/packages/outpost-mcp/src/exchange.ts
-+++ b/packages/outpost-mcp/src/exchange.ts
-@@ -5,7 +5,7 @@ import {
-   serializeErrorForLog,
-   type OutpostErrorReason
- } from './errors';
--import { expectsReply, messageId } from './message-guards';
-+import { expectsReply, isJSONRPCReply, messageId } from './message-guards';
- import { formatSseFrame, parseSseStream, SSE_CONTENT_TYPE } from './sse';
- import type {
-   McpForward,
-@@ -25,10 +25,10 @@ export type RunStreamableHttpPostExchangeInput = {
- };
- 
- let isEventStream = (contentType: string | null): boolean =>
--  !!contentType && contentType.split(';')[0]!.trim() === SSE_CONTENT_TYPE;
-+  !!contentType && contentType.split(';')[0]!.trim().toLowerCase() === SSE_CONTENT_TYPE;
- 
- let isJson = (contentType: string | null): boolean =>
--  !!contentType && contentType.split(';')[0]!.trim() === 'application/json';
-+  !!contentType && contentType.split(';')[0]!.trim().toLowerCase() === 'application/json';
- 
- let RESPONSE_HEADERS_TO_RELAY = [
-   'mcp-session-id',
-@@ -92,7 +92,12 @@ export let runStreamableHttpPostExchange = async (
- 
-         for await (let frame of parseSseStream(response.body)) {
-           let parsed = parseJsonMessage(frame.data);
--          if (parsed && expectedId !== undefined && messageId(parsed) === expectedId) {
-+          if (
-+            parsed &&
-+            isJSONRPCReply(parsed) &&
-+            expectedId !== undefined &&
-+            messageId(parsed) === expectedId
-+          ) {
-             terminal = parsed;
-             break;
-           }
-diff --git a/adapters/outpost-parent-adapter/src/routes/manifest.ts b/adapters/outpost-parent-adapter/src/routes/manifest.ts
-index 1268b3d..e95d455 100644
---- a/adapters/outpost-parent-adapter/src/routes/manifest.ts
-+++ b/adapters/outpost-parent-adapter/src/routes/manifest.ts
-@@ -17,15 +17,20 @@ type CachedManifestResponse = {
-   body: string;
- };
- 
-+let IDENTIFIER_PATTERN = /^[a-zA-Z0-9_-]+$/;
-+
- export let manifestHandler = (deps: ManifestHandlerDeps) => async (c: Context) => {
-   let outpostId = c.req.param('outpostId')!;
-+  if (!IDENTIFIER_PATTERN.test(outpostId)) {
-+    return c.json({ error: 'invalid_parameter', error_message: 'Invalid outpostId' }, 400);
++    return JSON.parse(new TextDecoder().decode(bytes));
++  } catch {
++    return undefined;
 +  }
- 
-   let cached = await deps.cache.get<CachedManifestResponse>(outpostId);
-   if (cached)
-     return new Response(cached.body, { status: cached.status, headers: cached.headers });
- 
-   let response = await deps.fetch(
--    joinUrl(deps.endpoint, `${deps.basePath}/manifest/${outpostId}`),
-+    joinUrl(deps.endpoint, `${deps.basePath}/manifest/${encodeURIComponent(outpostId)}`),
-     { method: 'GET', service: OUTPOST_PROTOCOL_SERVICE }
-   );
-   if (!response.ok) return response;
-diff --git a/adapters/outpost-parent-adapter/src/routes/public-key.ts b/adapters/outpost-parent-adapter/src/routes/public-key.ts
-index 68644ac..50c42eb 100644
---- a/adapters/outpost-parent-adapter/src/routes/public-key.ts
-+++ b/adapters/outpost-parent-adapter/src/routes/public-key.ts
-@@ -17,11 +17,19 @@ type CachedPublicKeyResponse = {
-   body: string;
  };
- 
-+let IDENTIFIER_PATTERN = /^[a-zA-Z0-9_-]+$/;
 +
- let cacheKeyFor = (outpostId: string, credentialId: string) => `${outpostId}:${credentialId}`;
- 
- export let publicKeyHandler = (deps: PublicKeyHandlerDeps) => async (c: Context) => {
-   let outpostId = c.req.param('outpostId')!;
-   let credentialId = c.req.param('credentialId')!;
-+  if (!IDENTIFIER_PATTERN.test(outpostId) || !IDENTIFIER_PATTERN.test(credentialId)) {
-+    return c.json(
-+      { error: 'invalid_parameter', error_message: 'Invalid outpostId or credentialId' },
-+      400
-+    );
-+  }
-   let key = cacheKeyFor(outpostId, credentialId);
- 
-   let cached = await deps.cache.get<CachedPublicKeyResponse>(key);
-@@ -29,7 +37,10 @@ export let publicKeyHandler = (deps: PublicKeyHandlerDeps) => async (c: Context)
-     return new Response(cached.body, { status: cached.status, headers: cached.headers });
- 
-   let response = await deps.fetch(
--    joinUrl(deps.endpoint, `${deps.basePath}/public-key/${outpostId}/${credentialId}`),
-+    joinUrl(
-+      deps.endpoint,
-+      `${deps.basePath}/public-key/${encodeURIComponent(outpostId)}/${encodeURIComponent(credentialId)}`
-+    ),
-     { method: 'GET', service: OUTPOST_PROTOCOL_SERVICE }
-   );
-   if (!response.ok) return response;
-diff --git a/adapters/outpost-parent-adapter/src/routes/issuer-key.ts b/adapters/outpost-parent-adapter/src/routes/issuer-key.ts
-index 1482d62..ca3387b 100644
---- a/adapters/outpost-parent-adapter/src/routes/issuer-key.ts
-+++ b/adapters/outpost-parent-adapter/src/routes/issuer-key.ts
-@@ -13,14 +13,23 @@ type CachedIssuerKeyResponse = {
-   body: string;
- };
- 
-+let IDENTIFIER_PATTERN = /^[a-zA-Z0-9_-]+$/;
++let isJsonRpcMessage = (value: unknown): value is JSONRPCMessage =>
++  !!value && typeof value === 'object' && (value as any).jsonrpc === '2.0';
 +
- export let issuerKeyHandler = (deps: IssuerKeyHandlerDeps) => async (c: Context) => {
-   let kid = c.req.param('kid')!;
-+  if (!IDENTIFIER_PATTERN.test(kid)) {
-+    return c.json({ error: 'invalid_parameter', error_message: 'Invalid kid' }, 400);
-+  }
- 
-   let cached = await deps.cache.get<CachedIssuerKeyResponse>(kid);
-   if (cached)
-     return new Response(cached.body, { status: cached.status, headers: cached.headers });
- 
--  let response = await forwardToParent(deps, `${deps.basePath}/issuer-key/${kid}`, c.req.raw);
-+  let response = await forwardToParent(
-+    deps,
-+    `${deps.basePath}/issuer-key/${encodeURIComponent(kid)}`,
-+    c.req.raw
-+  );
-   if (!response.ok) return response;
- 
-   let snapshot: CachedIssuerKeyResponse = {
-diff --git a/packages/outpost-server/src/manifest-types.ts b/packages/outpost-server/src/manifest-types.ts
-index f736986..8816470 100644
---- a/packages/outpost-server/src/manifest-types.ts
-+++ b/packages/outpost-server/src/manifest-types.ts
-@@ -21,15 +21,23 @@ export let isManifestAccessAllowed = (
-   childAccess: OutpostManifest['access'],
-   parentAccess: OutpostManifest['access']
- ): boolean => {
-+  if (childAccess.length === 0) return false;
-+
-   let parentServicesByCompartment = new Map<string, Set<string>>();
-   for (let entry of parentAccess) {
--    parentServicesByCompartment.set(
--      compartmentKey(entry.compartment),
--      new Set(entry.services.map(service => service.id))
--    );
-+    let key = compartmentKey(entry.compartment);
-+    let services = parentServicesByCompartment.get(key);
-+    if (!services) {
-+      services = new Set<string>();
-+      parentServicesByCompartment.set(key, services);
-+    }
-+    for (let service of entry.services) {
-+      services.add(service.id);
-+    }
-   }
- 
-   return childAccess.every(entry => {
-+    if (entry.services.length === 0) return false;
-     let parentServices = parentServicesByCompartment.get(compartmentKey(entry.compartment));
-     if (!parentServices) return false;
- 
-diff --git a/packages/outpost-signature/src/request.ts b/packages/outpost-signature/src/request.ts
-index ce4ac03..186ab60 100644
---- a/packages/outpost-signature/src/request.ts
-+++ b/packages/outpost-signature/src/request.ts
-@@ -68,7 +68,7 @@ export let buildRequestSignatureBase = (input: RequestSignatureInput): Uint8Arra
-     field.string('service', input.service),
-     field.string('method', input.method.toUpperCase()),
-     field.string('scheme', normalizeScheme(input.scheme)),
--    field.string('authority', normalizeAuthority(input.authority)),
-+    field.string('authority', normalizeAuthority(input.authority, input.scheme)),
-     field.string('path', input.path),
-     field.string('query', input.query),
-     field.uint('signed-header-count', input.signedHeaders.length),
-diff --git a/packages/outpost-cors/src/cors.ts b/packages/outpost-cors/src/cors.ts
-index 5543551..e107ccd 100644
---- a/packages/outpost-cors/src/cors.ts
-+++ b/packages/outpost-cors/src/cors.ts
-@@ -21,7 +21,7 @@ export let isCorsOriginAllowed = (
-   origin: string | undefined,
-   corsOrigins?: CorsOriginOption
- ): boolean => {
--  if (!origin) return false;
-+  if (!origin || origin.toLowerCase() === 'null') return false;
-   if (!corsOrigins) return true;
-   return typeof corsOrigins === 'function'
-     ? corsOrigins(origin)
-@@ -36,12 +36,16 @@ let applyCorsHeaders = (
-   for (let name of CORS_RESPONSE_HEADER_NAMES) headers.delete(name);
-   if (!isCorsOriginAllowed(origin, corsOrigins)) return;
- 
--  headers.set('Access-Control-Allow-Origin', origin!);
--  headers.set('Vary', 'Origin');
-+  if (corsOrigins) {
-+    headers.set('Access-Control-Allow-Origin', origin!);
-+    headers.set('Vary', 'Origin');
-+    headers.set('Access-Control-Allow-Credentials', 'true');
-+  } else {
-+    headers.set('Access-Control-Allow-Origin', '*');
-+  }
-   headers.set('Access-Control-Allow-Methods', CORS_ALLOW_METHODS);
-   headers.set('Access-Control-Allow-Headers', CORS_ALLOW_HEADERS);
-   headers.set('Access-Control-Expose-Headers', CORS_EXPOSE_HEADERS);
--  headers.set('Access-Control-Allow-Credentials', 'true');
-   headers.set('Access-Control-Max-Age', CORS_MAX_AGE);
- };
- 
-diff --git a/packages/outpost-status-page/src/create-status-page.ts b/packages/outpost-status-page/src/create-status-page.ts
-index ebacbf7..001c265 100644
---- a/packages/outpost-status-page/src/create-status-page.ts
-+++ b/packages/outpost-status-page/src/create-status-page.ts
-@@ -1,7 +1,7 @@
- import type { OutpostProxyAdapter } from '@metorial-outpost/proxy';
- import { Hono } from 'hono';
- import { readFile } from 'node:fs/promises';
--import { dirname, extname, join, resolve } from 'node:path';
-+import { dirname, extname, join, resolve, sep } from 'node:path';
- import { fileURLToPath } from 'node:url';
- import type { OutpostStatusPageData } from './types';
- 
-@@ -57,8 +57,9 @@ let readFileIfExists = async (path: string): Promise<Buffer | undefined> => {
- export let createOutpostStatusPage = (
-   options: CreateOutpostStatusPageOptions
- ): OutpostProxyAdapter => {
--  let distDir = options.distDir ?? defaultDistDir;
--  let assetsDir = join(distDir, 'assets');
-+  let distDir = resolve(options.distDir ?? defaultDistDir);
-+  let assetsDir = resolve(distDir, 'assets');
-+  let assetsPrefix = assetsDir.endsWith(sep) ? assetsDir : `${assetsDir}${sep}`;
- 
-   let cachedIndexHtml: string | null = null;
-   let readIndexHtml = async (): Promise<string> => {
-@@ -82,7 +83,7 @@ export let createOutpostStatusPage = (
-     let key = c.req.param('key');
- 
-     let targetPath = resolve(assetsDir, key);
--    if (!targetPath.startsWith(assetsDir)) return c.text('Forbidden', 403);
-+    if (!targetPath.startsWith(assetsPrefix)) return c.text('Forbidden', 403);
- 
-     let contents = await readFileIfExists(targetPath);
-     if (!contents) return c.text('Not Found', 404);
++let isCompressed = (contentEncoding: string | undefined): boolean =>
++  (contentEncoding ?? '')
++    .split(',')
++    .some(encoding => !['', 'identity'].includes(encoding.trim().toLowerCase()));

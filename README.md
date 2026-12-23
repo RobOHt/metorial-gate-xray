@@ -1,21 +1,64 @@
 # Metorial Gate X-Ray
 
-**Live Workbench:** https://roboht.github.io/metorial-gate-xray/
+**Live page:** https://roboht.github.io/metorial-gate-xray/outpost/
 
-An interactive HEAD-vs-Patched security, protocol, and distributed-systems verification workbench built for Metorial's open-source backend infrastructure (`metorial/outpost`, `metorial/cosmos`, `metorial/signal`, `metorial/cargo-bay`, `metorial/object-storage`, `metorial/cargo-hold`, `metorial/metorial-go`, `metorial/cli`, and `metorial/metorial`), backed by 9 `git apply --check`-verified unified patches, a 60-case TypeScript/Python SHA-256 parity test suite, and a read-only stdio MCP server.
+![Outpost before and after the fix, with a batched call](docs/uat/06-outpost-real-adapter-batch.png)
 
-![Metorial Gate X-Ray — Outpost MCP Proxy Lab](docs/uat/01-outpost-head.png)
+## A blocked tool still runs when the call arrives in a batch
 
-## What It Does
+[Outpost](https://github.com/metorial/outpost) is Metorial's open source MCP proxy. Its docs say middleware runs for every MCP message crossing the proxy, and [example 04](https://github.com/metorial/outpost/blob/a664c95/apps/mcp-proxy/examples/04-block-dangerous-tool.ts) uses that to block a tool called `delete_database`.
 
-Every scenario in this workbench traces directly to verified HEAD commits across Metorial's TypeScript, Go, HashiCorp Vault, and Rust repositories (with zero overlap with existing public `metorial/metorial` issues #160–#222):
+At commit `a664c95` the block holds for a single call. Wrap the same call in a JSON-RPC batch array and it goes through, because `classifyRequest` only recognises a single JSON-RPC object and everything else falls through to `passthrough`, which forwards the bytes without running any middleware. A gzipped body takes the same path.
+
+| How the call is sent | Middleware saw it | `delete_database` ran | With the fix |
+| --- | --- | --- | --- |
+| On its own | yes | no | same as before |
+| Inside a batch | no | **yes** | refused with 400 |
+| Gzipped | no | **yes**, if something upstream unzips it | refused with 415 |
+
+The [live page](https://roboht.github.io/metorial-gate-xray/outpost/) runs Outpost's own adapter and that middleware in the browser, before and after the fix, in front of a small MCP server built with the official SDK.
+
+## The fix
+
+[`outpost-live/refuse-batch-and-gzip.patch`](outpost-live/refuse-batch-and-gzip.patch) refuses both shapes on the connect routes and leaves everything else alone, including requests with no `Authorization` header, which Outpost forwards on purpose so that upstream can answer 401. MCP dropped batching in its [June 2025 revision](https://modelcontextprotocol.io/specification/2025-06-18/changelog).
+
+All 553 existing Outpost tests pass with the patch, along with 5 new ones, and 4 of those fail without it. The changed files also pass Outpost's Prettier config and a strict type check.
+
+```bash
+# with metorial/outpost checked out at a664c95 and its dependencies installed
+git -C ../outpost apply "$PWD/outpost-live/refuse-batch-and-gzip.patch"
+OUTPOST_ROOT=../outpost node ../outpost/node_modules/vitest/vitest.mjs run --config outpost-live/vitest.config.mjs
+
+# rebuild the page from two checkouts, one unmodified and one patched
+node outpost-live/build.mjs ../outpost ../outpost-patched dist/outpost
+```
+
+### Limits
+
+- The MCP server behind the page is a stand in. I have not tested Metorial's hosted endpoint, so this shows what Outpost forwards and not what the platform does with it.
+- A client that still batches under the March 2025 revision would now get a 400. Running each message in the batch through the middleware is the other way to fix this.
+
+## The simulation workbench
+
+https://roboht.github.io/metorial-gate-xray/ is an earlier page that models Metorial's code in TypeScript. It does not run that code, and I have not checked it against running services, so read it as notes.
+
+Corrected on 2026-12-23 after running Outpost's real source and tests:
+
+- The first Outpost patch applied cleanly but failed 8 of Outpost's 553 tests. The one above replaces it, also at its old path.
+- Forwarding a request with no `Authorization` header is intended behaviour, and the page no longer counts it as a flaw.
+- Outpost does send `Vary: Origin` and matches its CORS allowlist exactly. The page said otherwise.
+- Outpost does not match granted services by prefix. `verifyOutpostRequest` returns the list to its caller without comparing it.
+
+Those are the errors I have found so far, and there may be others.
+
+What the workbench models:
 
 1. **Outpost MCP Proxy (`metorial/outpost@a664c95`)**
-   - `classifyRequest` fail-open bypass on JSON-RPC batch arrays, `Content-Encoding: gzip`, and `?connection_token` without `Authorization` (bypassing PII redaction and tool-blocking middleware).
-   - `parseSseStream` per-chunk CRLF normalization splitting `\r` | `\n` across TCP chunks into spurious `\n\n` frame boundaries.
-   - `runStreamableHttpPostExchange` matching server-initiated requests (`sampling/createMessage` with `id: 1`) as terminal replies, bypassing middleware on intermediate SSE frames, and stripping non-2xx OAuth status codes.
-   - Default-enabled `OutpostParentAdapter` unauthenticated `/manifest/:outpostId` and `/public-key/:outpostId/:credentialId` routes with URL-decoded `..%2F` traversal signed by the parent Outpost's Ed25519 key.
-   - Missing `grantedServices` enforcement in `verifyOutpostRequest`, unconditional `X-Forwarded-Host` trust, vacuous `isManifestAccessAllowed([], parentAccess)`, and default wildcard credentialed CORS (`Access-Control-Allow-Credentials: true`).
+   - Batch arrays and compressed bodies skipping middleware, covered above with the real code.
+   - `parseSseStream` normalising line endings per chunk, so a `\r` and `\n` split across two chunks become a frame boundary.
+   - `runStreamableHttpPostExchange` matching a server request that reuses the client's id as the final reply.
+   - `OutpostParentAdapter` decoding `..%2F` in its `/manifest` and `/public-key` route parameters.
+   - `isManifestAccessAllowed` returning true for an empty list, and CORS reflecting any origin with credentials when no allowlist is set.
 2. **Cosmos Fleet Controller & Vault PKI (`metorial/cosmos@251381f`)**
    - `tls.Config.ClientAuth` unset (`tls.NoClientCert`), disabling mTLS even with `COSMOS_TLS_ENABLED=true`, paired with `StreamAgentMessages` falling back to self-asserted `msg.Hostname` and hijacking deployment streams.
    - Static `LoadTLSConfig()` ignoring 24h `VaultCertManager.RenewCertificate()` disk updates (guaranteed fleet-wide TLS outage at 72h cert expiry) plus unchecked Vault `secret.Data` type assertions.
@@ -34,13 +77,13 @@ Every scenario in this workbench traces directly to verified HEAD commits across
 
 ![Cosmos Vault PKI & mTLS Lab](docs/uat/02-cosmos-vault-timeline.png)
 
-## Verified Unified Patches
+## Patches
 
-All 9 unified diffs live under [`patches/`](patches/) and were checked with `git apply --check` against their exact upstream HEAD commits:
+All 9 diffs under [`patches/`](patches/) apply cleanly to the commit they name. Only the Outpost one has been run against its repo's own tests, so treat the others as proposals.
 
 | Patch | Target Repo & Commit | Verification |
 | --- | --- | --- |
-| `patches/01-outpost-mcp-security-sse-and-parent-adapter.patch` | `metorial/outpost@a664c95` | `git apply --check` PASS |
+| `patches/01-outpost-mcp-security-sse-and-parent-adapter.patch` | `metorial/outpost@a664c95` | 553 existing and 5 new tests pass |
 | `patches/02-cosmos-mtls-vault-reload-and-stream-safety.patch` | `metorial/cosmos@251381f` | `git apply --check` PASS |
 | `patches/03-signal-webhook-lifecycle-headers-ssrf-and-idempotency.patch` | `metorial/signal@b90112b` | `git apply --check` PASS |
 | `patches/04-cargo-bay-digest-validation-and-scoped-cache.patch` | `metorial/cargo-bay@2c6591e` | `git apply --check` PASS |
@@ -50,14 +93,16 @@ All 9 unified diffs live under [`patches/`](patches/) and were checked with `git
 | `patches/08-cli-browser-open-validation.patch` | `metorial/cli@945cb4e` | `git apply --check` PASS |
 | `patches/09-metorial-proto-null-guard-and-webhook-get.patch` | `metorial/metorial@019eeb8` | `git apply --check` PASS |
 
-## How It Was Tested
+## How the workbench was tested
+
+These check the simulation against itself and against its Python copy, not against Metorial's code.
 
 ```bash
 # 1. TypeScript strict typecheck + 60-case Vitest parity suite
 npm run typecheck
 npm test
 
-# 2. Independent Python 3 60-case SHA-256 parity suite (exact digest match: c7ac3f0b...853a743d)
+# 2. Independent Python 3 60-case SHA-256 parity suite (exact digest match: f93ad5a8...3f1bf06c)
 python -m pytest python/test_parity.py -v
 python python/gate_xray_parity.py
 

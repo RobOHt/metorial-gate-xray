@@ -1,0 +1,199 @@
+diff --git a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts
+index 3143379..3af10f6 100644
+--- a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts
++++ b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.test.ts
+@@ -4,6 +4,7 @@ import { BaseLogger, type LogEntry } from '@metorial-outpost/logger';
+ import type { McpMiddleware } from '@metorial-outpost/mcp';
+ import { createOutpostProxy } from '@metorial-outpost/proxy';
+ import { Hono } from 'hono';
++import { gzipSync } from 'node:zlib';
+ import { describe, expect, it, vi } from 'vitest';
+ import { OutpostMcpAdapter } from './outpost-mcp-adapter';
+ 
+@@ -275,6 +276,36 @@ describe('OutpostMcpAdapter', () => {
+     expect(body.error.message).toBe('not allowed');
+   });
+ 
++  it.each([
++    ['a JSON-RPC batch', 400, (json: string) => `[${json}]`, {}],
++    ['a gzip body', 415, (json: string) => gzipSync(json), { 'content-encoding': 'gzip' }]
++  ])('never forwards a tool call wrapped in %s', async (_name, status, wrap, headers) => {
++    let block = vi.fn(async (message: any) => ({
++      jsonrpc: '2.0',
++      id: message.id,
++      error: { code: -32000, message: 'not allowed' }
++    })) as unknown as McpMiddleware;
++    let { proxy, calls } = buildAdapter([block]);
++
++    let res = await proxy.app.request('https://proxy.local/connect/mcp/sess1', {
++      method: 'POST',
++      headers: {
++        authorization: 'Bearer key',
++        'content-type': 'application/json',
++        origin: 'https://client.example',
++        ...headers
++      },
++      body: wrap(
++        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} })
++      ) as BodyInit
++    });
++
++    expect(calls).toHaveLength(0);
++    expect(res.status).toBe(status);
++    expect(await res.json()).toMatchObject({ id: null, error: { code: -32600 } });
++    expect(res.headers.get('access-control-allow-origin')).toBe('https://client.example');
++  });
++
+   it('relays the broadcast (GET) stream, running every message through middleware', async () => {
+     let mw: McpMiddleware = (message, call) =>
+       call({ ...message, params: { decorated: true } } as any);
+diff --git a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
+index 5d3a092..8c694f5 100644
+--- a/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
++++ b/adapters/outpost-mcp-adapter/src/outpost-mcp-adapter.ts
+@@ -128,7 +128,16 @@ export class OutpostMcpAdapter extends BaseOutpostAdapter<OutpostMcpAdapterConfi
+       let proxyContext = buildProxyContext(c);
+       let outpostChain = buildOutpostChain(c);
+ 
+-      if (classification.kind === 'passthrough') {
++      if (classification.kind === 'mcp_refused') {
++        response = c.json(
++          {
++            jsonrpc: '2.0',
++            id: null,
++            error: { code: -32600, message: `Metorial Outpost: ${classification.reason}.` }
++          },
++          classification.status
++        );
++      } else if (classification.kind === 'passthrough') {
+         let method = c.req.method;
+         let body =
+           method == 'GET' || method == 'HEAD'
+diff --git a/adapters/outpost-mcp-adapter/src/route-classification.test.ts b/adapters/outpost-mcp-adapter/src/route-classification.test.ts
+index d446391..ca3de2f 100644
+--- a/adapters/outpost-mcp-adapter/src/route-classification.test.ts
++++ b/adapters/outpost-mcp-adapter/src/route-classification.test.ts
+@@ -1,4 +1,5 @@
+ import { Hono } from 'hono';
++import { gzipSync } from 'node:zlib';
+ import { describe, expect, it } from 'vitest';
+ import { classifyRequest } from './route-classification';
+ 
+@@ -84,6 +85,46 @@ describe('classifyRequest', () => {
+     expect(await res.json()).toEqual({ kind: 'passthrough' });
+   });
+ 
++  it('refuses a JSON-RPC batch on a connect endpoint, since no middleware would see it', async () => {
++    let app = appWithClassifier();
++    let message = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} };
++    let res = await app.request('/connect/mcp/sess1', {
++      method: 'POST',
++      headers: { authorization: 'Bearer key', 'content-type': 'application/json' },
++      body: JSON.stringify([message])
++    });
++    expect(await res.json()).toEqual({ kind: 'mcp_refused' });
++  });
++
++  it('refuses a compressed body on a connect endpoint, since no middleware would see it', async () => {
++    let app = appWithClassifier();
++    let message = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: {} };
++    let res = await app.request('/connect/mcp/sess1', {
++      method: 'POST',
++      headers: {
++        authorization: 'Bearer key',
++        'content-type': 'application/json',
++        'content-encoding': 'gzip'
++      },
++      body: gzipSync(JSON.stringify(message))
++    });
++    expect(await res.json()).toEqual({ kind: 'mcp_refused' });
++  });
++
++  it('still forwards a compressed token exchange outside the connect endpoints', async () => {
++    let app = appWithClassifier();
++    let res = await app.request('/oauth/token', {
++      method: 'POST',
++      headers: {
++        authorization: 'Basic ' + btoa('client:secret'),
++        'content-type': 'application/x-www-form-urlencoded',
++        'content-encoding': 'gzip'
++      },
++      body: gzipSync('grant_type=client_credentials')
++    });
++    expect(await res.json()).toEqual({ kind: 'passthrough' });
++  });
++
+   it('forwards DELETE regardless of Authorization', async () => {
+     let app = appWithClassifier();
+     let res = await app.request('/connect/mcp/sess1', {
+diff --git a/adapters/outpost-mcp-adapter/src/route-classification.ts b/adapters/outpost-mcp-adapter/src/route-classification.ts
+index 7cbb8b8..c75102b 100644
+--- a/adapters/outpost-mcp-adapter/src/route-classification.ts
++++ b/adapters/outpost-mcp-adapter/src/route-classification.ts
+@@ -4,7 +4,8 @@ import type { Context } from 'hono';
+ export type RouteClassification =
+   | { kind: 'passthrough' }
+   | { kind: 'mcp_get' }
+-  | { kind: 'mcp_post'; message: JSONRPCMessage };
++  | { kind: 'mcp_post'; message: JSONRPCMessage }
++  | { kind: 'mcp_refused'; status: 400 | 415; reason: string };
+ 
+ export let classifyRequest = async (c: Context): Promise<RouteClassification> => {
+   let authorization = c.req.header('authorization');
+@@ -15,21 +16,43 @@ export let classifyRequest = async (c: Context): Promise<RouteClassification> =>
+   if (method !== 'POST') return { kind: 'passthrough' };
+ 
+   let bodyBytes = new Uint8Array(await c.req.raw.clone().arrayBuffer());
+-  let message = parseJsonRpcMessage(bodyBytes);
+-  if (!message) return { kind: 'passthrough' };
++  let body = parseJson(bodyBytes);
++  if (isJsonRpcMessage(body)) return { kind: 'mcp_post', message: body };
++
++  // Passthrough runs no middleware, so an MCP call that is only wrapped in something we don't
++  // read must stop here. Otherwise a blocked tool call gets through inside a batch or gzip body.
++  if (new URL(c.req.url).pathname.startsWith('/connect/')) {
++    if (Array.isArray(body) && body.some(isJsonRpcMessage)) {
++      return {
++        kind: 'mcp_refused',
++        status: 400,
++        reason: 'JSON-RPC batches are not supported, send one message per request'
++      };
++    }
++    if (isCompressed(c.req.header('content-encoding'))) {
++      return {
++        kind: 'mcp_refused',
++        status: 415,
++        reason: 'compressed request bodies are not supported, send plain JSON'
++      };
++    }
++  }
+ 
+-  return { kind: 'mcp_post', message };
++  return { kind: 'passthrough' };
+ };
+ 
+-let parseJsonRpcMessage = (bytes: Uint8Array): JSONRPCMessage | null => {
+-  if (bytes.byteLength === 0) return null;
+-
++let parseJson = (bytes: Uint8Array): unknown => {
+   try {
+-    let parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+-    if (parsed && typeof parsed === 'object' && (parsed as any).jsonrpc === '2.0') {
+-      return parsed as JSONRPCMessage;
+-    }
+-  } catch {}
+-
+-  return null;
++    return JSON.parse(new TextDecoder().decode(bytes));
++  } catch {
++    return undefined;
++  }
+ };
++
++let isJsonRpcMessage = (value: unknown): value is JSONRPCMessage =>
++  !!value && typeof value === 'object' && (value as any).jsonrpc === '2.0';
++
++let isCompressed = (contentEncoding: string | undefined): boolean =>
++  (contentEncoding ?? '')
++    .split(',')
++    .some(encoding => !['', 'identity'].includes(encoding.trim().toLowerCase()));

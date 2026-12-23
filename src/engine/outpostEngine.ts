@@ -81,14 +81,12 @@ export function simulateClassifyRequest(
   if (mode === 'head') {
     if (!hasAuthHeader) {
       if (hasQueryToken) {
-        vulnerabilitiesTriggered.push('query-token-auth-bypass');
         trace.push(
-          'HEAD: route-classification.ts only checks Authorization header; ?connection_token request fails open to passthrough with zero middleware.',
+          'HEAD: no Authorization header, so the request is forwarded with no middleware. Outpost tests assert this. Whether upstream accepts connection_token alone is not tested here.',
         );
       } else {
-        vulnerabilitiesTriggered.push('unauth-mcp-fail-open');
         trace.push(
-          'HEAD: unauthenticated request to /connect/mcp* fails open to passthrough instead of rejecting.',
+          'HEAD: no Authorization header, so the request is forwarded with no middleware. This is intended, Outpost tests assert it and expect upstream to answer 401.',
         );
       }
       return {
@@ -165,7 +163,7 @@ export function simulateClassifyRequest(
       if (Array.isArray(parsed)) {
         vulnerabilitiesTriggered.push('batch-array-fail-open');
         trace.push(
-          'HEAD: JSON-RPC batch array fails !Array.isArray(body) guard and falls open to passthrough, bypassing all middleware & PII redaction.',
+          'HEAD: a JSON-RPC batch array has no top-level jsonrpc field, so parseJsonRpcMessage returns null and the request is forwarded with no middleware.',
         );
         return {
           mode,
@@ -855,16 +853,12 @@ export function simulateRequestAuthAndCors(
       );
     } else if (input.grantedServices.includes(input.requestedService)) {
       serviceAuthorized = true;
-    } else if (
-      input.grantedServices.some((g) => g.length > 0 && input.requestedService.startsWith(g))
-    ) {
-      serviceAuthorized = true;
-      vulnerabilitiesTriggered.push('service-prefix-confusion');
-      trace.push(
-        `HEAD: prefix match granted "${input.requestedService}" against [${input.grantedServices.join(', ')}].`,
-      );
     } else {
-      serviceAuthorized = false;
+      serviceAuthorized = true;
+      vulnerabilitiesTriggered.push('granted-services-not-compared');
+      trace.push(
+        `HEAD: verifyOutpostRequest returns grantedServices [${input.grantedServices.join(', ')}] to its caller without comparing them, so "${input.requestedService}" is not refused here.`,
+      );
     }
   } else {
     if (input.childAccessEmpty) {
@@ -895,25 +889,18 @@ export function simulateRequestAuthAndCors(
       if (allowlist.length === 0 || allowlist.includes('*')) {
         corsAllowedOrigin = origin;
         corsAllowCredentials = true;
-        varyOriginSet = false;
+        varyOriginSet = true;
         vulnerabilitiesTriggered.push('cors-wildcard-credentials-reflection');
-        vulnerabilitiesTriggered.push('cors-missing-vary-origin');
         trace.push(
-          `HEAD: reflected arbitrary Origin "${origin}" with Access-Control-Allow-Credentials: true and omitted Vary: Origin.`,
+          `HEAD: with no allowlist set, reflected Origin "${origin}" with Access-Control-Allow-Credentials: true and Vary: Origin.`,
         );
       } else if (allowlist.includes(origin)) {
         corsAllowedOrigin = origin;
         corsAllowCredentials = true;
-        varyOriginSet = false;
-        vulnerabilitiesTriggered.push('cors-missing-vary-origin');
-        trace.push(`HEAD: allowed Origin "${origin}" but omitted Vary: Origin.`);
-      } else if (allowlist.some((allowed) => origin.startsWith(allowed))) {
-        corsAllowedOrigin = origin;
-        corsAllowCredentials = true;
-        varyOriginSet = false;
-        vulnerabilitiesTriggered.push('cors-origin-prefix-bypass');
-        vulnerabilitiesTriggered.push('cors-missing-vary-origin');
-        trace.push(`HEAD: prefix match reflected spoofed Origin "${origin}" with credentials.`);
+        varyOriginSet = true;
+        trace.push(`HEAD: exact allowlist match for "${origin}" with Vary: Origin.`);
+      } else {
+        trace.push(`HEAD: Origin "${origin}" is not on the allowlist, so no CORS headers are sent.`);
       }
     } else {
       const exactAllowed = allowlist.some((allowed) => allowed !== '*' && allowed === origin);
@@ -955,7 +942,7 @@ export const OUTPOST_PRESETS: readonly OutpostPreset[] = [
     id: 'outpost-batch-fail-open',
     label: 'JSON-RPC Batch Fail-Open',
     severity: 'critical',
-    summary: 'Batch array bypasses !Array.isArray() guard, skipping PII redaction and MCP middleware.',
+    summary: 'A batch array has no top-level jsonrpc field, so it falls through to passthrough and skips all middleware.',
     target: 'classify',
     input: {
       method: 'POST',
@@ -982,9 +969,9 @@ export const OUTPOST_PRESETS: readonly OutpostPreset[] = [
   },
   {
     id: 'outpost-query-token-bypass',
-    label: '?connection_token Query Auth Bypass',
-    severity: 'critical',
-    summary: 'Auth passed via ?connection_token without Authorization header falls open to passthrough.',
+    label: '?connection_token, No Authorization',
+    severity: 'medium',
+    summary: 'Forwarded with no middleware, as Outpost tests expect. Not tested against an upstream that accepts connection_token alone.',
     target: 'classify',
     input: {
       method: 'POST',

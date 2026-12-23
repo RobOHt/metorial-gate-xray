@@ -147,14 +147,14 @@ export function EvalsPatchesTab() {
         </div>
       </PanelCard>
 
-      {/* 2. 9 git apply --check Verified Unified Patches */}
+      {/* 2. Unified patches */}
       <PanelCard
-        title="2. Drop-In Unified Patches (9/9 Verified with git apply --check Against Metorial HEAD)"
-        subtitle="Real unified diffs generated directly from Metorial's public GitHub repositories with zero fuzz and verified cleanly against each HEAD commit."
+        title="2. Unified Patches Against Metorial HEAD"
+        subtitle="Each diff applies cleanly to the commit it names. Only the Outpost diff has been run against its repo's own tests, so treat the others as proposals."
         badge={
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/40">
             <FileCode2 className="w-3.5 h-3.5" />
-            9/9 git apply --check PASS
+            9/9 apply cleanly
           </span>
         }
       >
